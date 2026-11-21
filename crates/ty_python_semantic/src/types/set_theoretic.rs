@@ -242,11 +242,17 @@ impl<'db> UnionType<'db> {
                 && matches!(elements.peek(), Some(Type::Union(union)) if union.elements(db).len() >= WIDE_UNION))
         {
             let elements = elements.collect::<Box<[_]>>();
+            // A wide union can reuse ordinary normalization when none of its members
+            // contain aliases, including aliases nested in type arguments.
+            let unpack_aliases = min >= WIDE_UNION
+                && !elements
+                    .iter()
+                    .any(|&ty| visitor::any_over_type(db, env, ty, false, Type::is_alias_like));
             return OrderedUnionInput::new(
                 db,
                 env.program(db),
                 elements,
-                false,
+                unpack_aliases,
                 RecursivelyDefined::No,
             )
             .normalize(db);
