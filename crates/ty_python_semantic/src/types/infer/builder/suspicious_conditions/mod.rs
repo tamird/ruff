@@ -404,7 +404,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
         !self.in_string_annotation()
             && self.context.should_check_file()
-            && !self.file().is_stub(self.db())
+            && !self.program_file().is_stub(self.db())
             && RELEVANT_RULES
                 .iter()
                 .any(|rule| self.context.is_lint_enabled(rule))

@@ -1125,7 +1125,7 @@ impl<'db> FunctionLiteral<'db> {
         if self.has_known_decorator(db, FunctionDecorators::ABSTRACT_METHOD) {
             return Some(AbstractMethodKind::Explicit);
         }
-        if self.last_definition.file(db).is_stub(db) {
+        if self.last_definition.program_file(db).is_stub(db) {
             return None;
         }
         if !enclosing_class.is_protocol(db) {
@@ -1177,7 +1177,7 @@ impl<'db> FunctionLiteral<'db> {
     /// Methods defined in stub files are never considered to have trivial bodies,
     /// since stubs use `...` as a placeholder regardless of the runtime implementation.
     fn has_trivial_body(self, db: &'db dyn Db) -> bool {
-        !self.last_definition.file(db).is_stub(db)
+        !self.last_definition.program_file(db).is_stub(db)
             && matches!(
                 self.body_kind(db),
                 FunctionBodyKind::Stub | FunctionBodyKind::AlwaysRaisesNotImplementedError
@@ -1509,7 +1509,7 @@ impl<'db> FunctionType<'db> {
                             .analysis_settings(self.file(db))
                             .return_type_inference
                             .is_active()
-                        && !self.file(db).is_stub(db)
+                        && !self.program_file(db).is_stub(db)
                         && !self.has_explicit_return_annotation(db) =>
                 {
                     // When we call an unannotated method on a type like `Box[int]`, where `Box[T]`
@@ -1845,7 +1845,7 @@ impl<'db> FunctionType<'db> {
             || !db.analysis_settings(self.file(db)).return_type_inference.is_active()
             || self.has_explicit_return_annotation(db)
             // We never infer return types in stubs
-            || self.file(db).is_stub(db)
+            || self.program_file(db).is_stub(db)
             // An (invalid) function with a single `@overload` could still fall through the filter above.
             // We should not replace the `@overload`'s return type with the inferred type from the implementation.
             || !self.overloads_and_implementation(db).0.is_empty()

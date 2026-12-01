@@ -63,6 +63,13 @@ pub struct ProgramFile<'db> {
     pub program: Program<'db>,
 }
 
+/// How declarations in a file are interpreted during type checking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramFileKind {
+    Source,
+    Stub,
+}
+
 impl get_size2::GetSize for ProgramFile<'_> {}
 
 impl<'db> ProgramFile<'db> {
@@ -74,6 +81,21 @@ impl<'db> ProgramFile<'db> {
     /// Returns the physical file represented by this program file.
     pub fn file(self, db: &'db dyn Db) -> File {
         self.python_file(db).file(db)
+    }
+
+    /// Returns whether declarations in this file use stub semantics.
+    pub fn is_stub(self, db: &'db dyn Db) -> bool {
+        self.kind(db) == ProgramFileKind::Stub
+    }
+
+    pub(crate) fn kind(self, db: &'db dyn Db) -> ProgramFileKind {
+        db.file_kind_override(self).unwrap_or_else(|| {
+            if self.file(db).is_stub(db) {
+                ProgramFileKind::Stub
+            } else {
+                ProgramFileKind::Source
+            }
+        })
     }
 
     /// Returns the module-resolution environment for this program file.

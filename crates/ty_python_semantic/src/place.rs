@@ -586,7 +586,7 @@ pub(crate) fn imported_symbol<'db>(
     // module we're dealing with.
     file.map_or_default(|file| {
         let requires_explicit_reexport = requires_explicit_reexport.unwrap_or_else(|| {
-            if file.file(db).is_stub(db) {
+            if file.is_stub(db) {
                 RequiresExplicitReExport::Yes
             } else {
                 RequiresExplicitReExport::No
@@ -1478,7 +1478,7 @@ pub(crate) fn place_by_id<'db>(
 
             // Private scopes cannot be modified externally. We also trust undeclared places
             // in stubs and expose their raw type.
-            if scope.scope(db).visibility().is_private() || scope.file(db).is_stub(db) {
+            if scope.scope(db).visibility().is_private() || scope.program_file(db).is_stub(db) {
                 return inferred.with_qualifiers(qualifiers);
             }
 
@@ -2436,7 +2436,7 @@ pub(crate) mod implicit_globals {
             let DefinitionState::Defined(definition) = binding.binding else {
                 continue;
             };
-            if file.is_stub(db) && !is_reexported(db, definition) {
+            if program_file.is_stub(db) && !is_reexported(db, definition) {
                 continue;
             }
             if evaluate_reachability(db, use_def, binding.reachability_constraint).is_always_false()

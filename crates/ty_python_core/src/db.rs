@@ -7,6 +7,13 @@ use crate::program::{Program, ProgramSettings};
 /// Database giving access to semantic information about a Python program.
 #[salsa::db]
 pub trait Db: ModuleResolverDb {
+    /// Overrides how ty interprets declarations in this program file.
+    /// Return `None` to use the physical file's Python source or stub classification.
+    /// An override that changes during a session must depend on tracked inputs.
+    fn file_kind_override(&self, _file: crate::ProgramFile<'_>) -> Option<crate::ProgramFileKind> {
+        None
+    }
+
     /// Returns `true` if the file should be checked.
     fn should_check_file(&self, file: File) -> bool;
 }

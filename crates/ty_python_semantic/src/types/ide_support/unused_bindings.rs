@@ -103,9 +103,8 @@ pub struct UnusedBinding {
 /// reported, but only if the symbol is neither bound nor used elsewhere in the scope.
 #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
 pub fn unused_bindings(db: &dyn Db, file: ProgramFile<'_>) -> Box<[UnusedBinding]> {
-    let source_file = file.file(db);
     let parsed = parsed_module(db, file.python_file(db)).load(db);
-    let is_stub_file = source_file.is_stub(db);
+    let is_stub_file = file.is_stub(db);
     let index = semantic_index(db, file);
     let mut unused = Vec::new();
     // A used synthetic definition counts as a use of the user-visible definitions it represents.
