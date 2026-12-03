@@ -4209,6 +4209,41 @@ impl<'db> CandidateResidual<'db> {
         Ok(Some((replay, bindings)))
     }
 
+    /// Comparing an identity function with a callback from `A` to `B` can leave both variables
+    /// bound to the identity's `T`, and `T` bound back to `A`. If the variables share a
+    /// representative with a static upper bound, that bound is a candidate for all three.
+    fn alias_cycle_bound(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        selected: &[TypeVarSolution<'db>],
+    ) -> Option<Type<'db>> {
+        if selected.len() < 2
+            || selected
+                .iter()
+                .any(|binding| !binding.solution.is_type_var())
+        {
+            return None;
+        }
+        let context = GenericContext::from_typevar_instances(
+            db,
+            env,
+            selected.iter().map(|binding| binding.bound_typevar),
+        );
+        let specialization =
+            context.specialize_recursive(db, selected.iter().map(|binding| Some(binding.solution)));
+        let (first, rest) = specialization.types(db).split_first()?;
+        let representative = first.as_typevar()?;
+        if !selected
+            .iter()
+            .any(|binding| binding.bound_typevar == representative)
+            || rest.iter().any(|ty| ty != first)
+        {
+            return None;
+        }
+        let bound = representative.typevar(db).upper_bound(db, env)?;
+        bound.is_fully_static(db, env).then_some(bound)
+    }
+
     fn replay_holds<L: SolutionLimits>(
         &self,
         db: &'db dyn Db,
@@ -4341,7 +4376,7 @@ impl<'db> CandidateResidual<'db> {
             } else {
                 &[&fixed, &[]]
             };
-            for fixed in attempts {
+            'attempts: for fixed in attempts {
                 let remaining = TypeVarSet::from_typevars(
                     db,
                     joint_inferable.iter(db).filter(|typevar| {
@@ -4409,29 +4444,44 @@ impl<'db> CandidateResidual<'db> {
                     continue;
                 }
                 joint.solved_typevars.extend(fixed.iter().copied());
-                let (replay, bindings) = match Self::specialize_witness(
-                    db,
-                    env,
-                    when,
-                    joint_inferable,
-                    *locals,
-                    &joint.solved_typevars,
-                    type_budget,
-                ) {
-                    Ok(Some(witness)) => witness,
-                    Ok(None) => continue,
-                    Err(_) => break,
-                };
-                let ambient = Self::specialize(db, env, ambient, &bindings);
-                let replay = ambient.implies(db, builder, || replay);
-                if !self.replay_holds(db, env, replay, limits)? {
-                    continue;
+                for try_bound in [false, true] {
+                    let check_domains = if try_bound {
+                        let Some(bound) = Self::alias_cycle_bound(db, env, &joint.solved_typevars)
+                        else {
+                            break;
+                        };
+                        for binding in &mut joint.solved_typevars {
+                            binding.solution = bound;
+                        }
+                        // A concrete choice must also satisfy the callers' declared bounds.
+                        joint_inferable
+                    } else {
+                        *locals
+                    };
+                    let (replay, bindings) = match Self::specialize_witness(
+                        db,
+                        env,
+                        when,
+                        joint_inferable,
+                        check_domains,
+                        &joint.solved_typevars,
+                        type_budget,
+                    ) {
+                        Ok(Some(witness)) => witness,
+                        Ok(None) => continue,
+                        Err(_) => break 'attempts,
+                    };
+                    let ambient = Self::specialize(db, env, ambient, &bindings);
+                    let replay = ambient.implies(db, builder, || replay);
+                    if !self.replay_holds(db, env, replay, limits)? {
+                        continue;
+                    }
+                    caller.solved_typevars = bindings
+                        .into_iter()
+                        .filter(|binding| !binding.bound_typevar.is_inferable(db, *locals))
+                        .collect();
+                    return ControlFlow::Continue(Some((caller, false)));
                 }
-                caller.solved_typevars = bindings
-                    .into_iter()
-                    .filter(|binding| !binding.bound_typevar.is_inferable(db, *locals))
-                    .collect();
-                return ControlFlow::Continue(Some((caller, false)));
             }
             // Neither an unresolved witness nor a refuted provisional choice justifies an
             // ordinary result type. Keep only the explicit incomplete outcome.
