@@ -64,7 +64,7 @@ Literal[float]
             .with_file("/src/native.pyi", declarations)
             .with_file("/src/main.py", source);
         let builder = if supplied {
-            builder.with_subscript_result_bound_provider(|db, file, receiver| {
+            builder.with_subscript_result_bound_provider(|db, file, receiver, key| {
                 let env = ProgramEnvironment::from_file(file);
                 let native_file = system_path_to_file(db, "/src/native.pyi").ok()?;
                 let native_file = db.program_file(native_file);
@@ -84,6 +84,7 @@ Literal[float]
                         name, "Invalid",
                         "invalid runtime subscription reached result refinement"
                     );
+                    assert_eq!(key, Type::int_literal(0));
                     return Some(KnownClass::Str.to_instance(db, &env));
                 }
                 None

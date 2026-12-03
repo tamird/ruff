@@ -179,7 +179,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         };
         let db = self.db();
         let result = db
-            .provided_subscript_result_bound(self.program_file(), value_ty)
+            .provided_subscript_result_bound(
+                self.program_file(),
+                value_ty,
+                self.expression_type(&subscript.slice),
+            )
             .map_or(result, |bound| {
                 IntersectionType::from_two_elements(db, self.program_environment(), result, bound)
             });

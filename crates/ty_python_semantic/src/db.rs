@@ -221,7 +221,7 @@ pub trait Db: PythonCoreDb {
     ///
     /// Successful runtime subscription results are intersected with this bound, preserving
     /// exact results and `Never`. Runtime dispatch errors bypass refinement and retain their
-    /// diagnostics and recovery types. The bound must hold whenever an index returns a value.
+    /// diagnostics and recovery types. The bound must hold whenever this key returns a value.
     /// The selector can also observe class/type-form operands from legacy type-application
     /// recovery paths. Implementations must return `None` for those operands: only identified
     /// native runtime instances are eligible. Type-application behavior is not refined here.
@@ -232,6 +232,7 @@ pub trait Db: PythonCoreDb {
         &'db self,
         _file: ProgramFile<'db>,
         _receiver: crate::types::Type<'db>,
+        _key: crate::types::Type<'db>,
     ) -> Option<crate::types::Type<'db>> {
         None
     }
@@ -461,6 +462,7 @@ pub(crate) mod tests {
     type SubscriptResultBoundProvider = for<'db> fn(
         &'db TestDb,
         ProgramFile<'db>,
+        crate::types::Type<'db>,
         crate::types::Type<'db>,
     ) -> Option<crate::types::Type<'db>>;
     type ContextualParametersProvider = for<'db> fn(&'db TestDb, Definition<'db>) -> Box<[Name]>;
@@ -752,9 +754,10 @@ pub(crate) mod tests {
             &'db self,
             file: ProgramFile<'db>,
             receiver: crate::types::Type<'db>,
+            key: crate::types::Type<'db>,
         ) -> Option<crate::types::Type<'db>> {
             self.subscript_result_bound_provider
-                .and_then(|provider| provider(self, file, receiver))
+                .and_then(|provider| provider(self, file, receiver, key))
         }
 
         fn provided_contextual_parameters(&self, definition: Definition<'_>) -> Box<[Name]> {
