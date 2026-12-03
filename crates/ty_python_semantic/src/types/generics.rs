@@ -2773,6 +2773,17 @@ impl<'db> TypeVarInference<'db> {
         self.project_merged_specialization(db, choose, None)
     }
 
+    /// An explicit receiver can tie its own type parameter to the class parameter.
+    /// For `Box[T]` with `__init__[S: int](self: Box[S])`, even `Box()` produces
+    /// a box of integers. Preserve the bounded variable when substituting T = S, S = T.
+    pub(super) fn constructor_receiver_specialization(
+        self,
+        db: &'db dyn Db,
+    ) -> Specialization<'db> {
+        self.generic_context(db)
+            .specialize_recursive(db, self.merged_types(db).iter().copied())
+    }
+
     /// Keep missing and unresolved selections provisional when extracting inference evidence.
     /// A gradual type supplied by an argument remains gradual.
     pub(crate) fn merged_partial_specialization(

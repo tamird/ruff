@@ -509,8 +509,11 @@ impl<'db> ConstructorBinding<'db> {
             } else {
                 let self_parameter_types = (|| {
                     let self_param_ty = overload.signature.parameters().get(0)?.annotated_type();
-                    let resolved_self_param_ty = self_param_ty
-                        .apply_optional_specialization(db, overload.merged_specialization(db));
+                    let specialization = overload
+                        .inference
+                        .map(|inference| inference.constructor_receiver_specialization(db));
+                    let resolved_self_param_ty =
+                        self_param_ty.apply_optional_specialization(db, specialization);
                     let mut types = project_class_arguments(self_param_ty, resolved_self_param_ty)?;
                     for mapped_ty in types.iter_mut().flatten() {
                         let without_unknown =
