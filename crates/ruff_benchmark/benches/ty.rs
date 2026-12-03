@@ -1748,6 +1748,21 @@ fn benchmark_vararg_parameter_type_accumulation(criterion: &mut Criterion) {
     );
 }
 
+/// Literal-key groups should skip generic default inference for unrelated keys.
+fn benchmark_typed_dict_get_many_groups(criterion: &mut Criterion) {
+    let mut code =
+        "from typing import Literal, TypedDict\n\nclass Fields(TypedDict, total=False):\n"
+            .to_string();
+    for i in 0..200 {
+        writeln!(code, "    a{i}: Literal[{i}]\n    b{i}: Literal[{i}]").ok();
+    }
+    code.push_str("\ndef check(data: Fields):\n");
+    for i in 0..200 {
+        writeln!(code, "    data.get(\"a{i}\", None)").ok();
+    }
+    benchmark_micro_case(criterion, "ty_micro[typed_dict_get_many_groups]", &code);
+}
+
 /// Regression benchmark for contextual inference of `TypedDict.get` with a large literal union.
 ///
 /// Passing the result to a typed function should not retry inference against each literal in the
@@ -3212,6 +3227,7 @@ criterion_group!(
     benchmark_list_of_generic_callable,
     benchmark_paramspec_bounded_overloads,
     benchmark_vararg_parameter_type_accumulation,
+    benchmark_typed_dict_get_many_groups,
     benchmark_typed_dict_get_large_literal_union,
     benchmark_very_large_tuple,
     benchmark_nested_tuple_comparison,

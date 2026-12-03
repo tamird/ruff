@@ -4031,6 +4031,7 @@ def optional(
     reveal_type(values.get(key, []))  # revealed: list[str]
     reveal_type(values.get(platform_key, {}))  # revealed: dict[str, list[str]]
     reveal_type(values.get(key, "missing"))  # revealed: list[str] | Literal["missing"]
+    reveal_type(values.get("dev_deps", "missing"))  # revealed: list[str] | Literal["missing"]
     reveal_type(values.get(key, default))  # revealed: Unknown
     wrong: int = values.get(key, [])  # error: [invalid-assignment]
 ```
@@ -4059,6 +4060,18 @@ def mixed(
     # TODO: These results should preserve the selected field types.
     reveal_type(values.get(presence, "missing"))  # revealed: Unknown | Literal["missing"]
     reveal_type(values.get(kinds))  # revealed: Unknown | None
+```
+
+Grouping currently uses type identity. Reordered unions get separate overloads, as do a PEP 695 type
+alias and its target. TODO: Group keys with equivalent declared types.
+
+```py
+class ReorderedFields(TypedDict):
+    first: int | str
+    second: str | int
+
+def _(data: ReorderedFields, key: Literal["first", "second"]):
+    reveal_type(data.get(key))  # revealed: Unknown | None
 ```
 
 ## `get()` with literal union defaults
