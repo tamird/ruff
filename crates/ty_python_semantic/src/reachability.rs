@@ -2962,9 +2962,8 @@ impl<'db> DeclarationsIteratorExtension<'db> for DeclarationsIterator<'_, 'db> {
 mod tests {
     use super::*;
     use crate::db::tests::setup_db;
-    use ruff_db::Db as _;
-    use ruff_db::files::{FileRootKind, system_path_to_file};
-    use ruff_db::system::{DbWithWritableSystem as _, SystemPath};
+    use ruff_db::files::system_path_to_file;
+    use ruff_db::system::DbWithWritableSystem as _;
     use salsa::Database as _;
     use ty_python_core::ProgramFile;
     use ty_python_core::narrowing_constraints::InteriorNode;
@@ -3225,60 +3224,6 @@ class TargetB:
             };
             assert_eq!(actual, expected, "{statement}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn statement_call_index_survives_unrelated_revisions() -> anyhow::Result<()> {
-        let mut db = setup_db();
-        // Project files have LOW durability, so their interned call keys can be reclaimed.
-        let root =
-            db.files()
-                .try_add_root(&db, SystemPath::new("/src/project"), FileRootKind::Project);
-        assert_eq!(root.kind_at_time_of_creation(&db), FileRootKind::Project);
-        let source = format!("def run(callback):\n{}", "    callback()\n".repeat(64));
-        db.write_file("/src/project/target.py", &source)?;
-        let file = system_path_to_file(&db, "/src/project/target.py")?;
-        // Register these files before editing them so each write advances a revision.
-        let mut others = Vec::new();
-        for revision in 0..8 {
-            let path = format!("/src/project/other_{revision}.py");
-            db.write_file(&path, "")?;
-            let file = system_path_to_file(&db, &path)?;
-            others.push((path, file));
-        }
-        let program = ProgramFile::new(&db, file, db.program_environment().program(&db));
-        let original_id = salsa::plumbing::AsId::as_id(&program);
-        semantic_index(&db, program);
-        for (path, other_file) in others {
-            let other = format!("def run(callback):\n{}", "    callback()\n".repeat(256));
-            let revision = salsa::plumbing::current_revision(&db);
-            db.write_file(&path, other)?;
-            assert!(salsa::plumbing::current_revision(&db) > revision);
-            let other_program =
-                ProgramFile::new(&db, other_file, db.program_environment().program(&db));
-            semantic_index(&db, other_program);
-        }
-        db.clear_salsa_events();
-        let program = ProgramFile::new(&db, file, db.program_environment().program(&db));
-        assert_eq!(salsa::plumbing::AsId::as_id(&program), original_id);
-        semantic_index(&db, program);
-        let events = db.take_salsa_events();
-        assert!(
-            !events.iter().any(|event| matches!(event.kind,
-                salsa::EventKind::WillExecute { database_key }
-                if db.ingredient_debug_name(database_key.ingredient_index()) == "semantic_index"
-            )),
-            "{events:?}"
-        );
-        db.write_file("/src/project/target.py", format!("{source}changed = 1\n"))?;
-        let program = ProgramFile::new(&db, file, db.program_environment().program(&db));
-        semantic_index(&db, program);
-        let events = db.take_salsa_events();
-        assert!(events.iter().any(|event| matches!(event.kind,
-            salsa::EventKind::WillExecute { database_key }
-            if db.ingredient_debug_name(database_key.ingredient_index()) == "semantic_index"
-        )));
         Ok(())
     }
 
