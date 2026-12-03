@@ -3631,16 +3631,29 @@ impl<'src> Parser<'src> {
         self.at(TokenKind::Lsqb).then(|| self.parse_type_params())
     }
 
+    pub(crate) fn parse_type_param_list(
+        mut self,
+    ) -> Result<crate::Parsed<ast::TypeParams>, crate::ParseError> {
+        let params = self.maybe_grow_stack(Self::parse_type_params);
+        self.add_unsupported_syntax_error(
+            UnsupportedSyntaxErrorKind::TypeParameterList,
+            params.range,
+        );
+        self.eat(TokenKind::Newline);
+        if !self.expect(TokenKind::EndOfFile) {
+            while !self.eat(TokenKind::EndOfFile) {
+                self.bump_any();
+            }
+        }
+        self.finish(params).into_result()
+    }
+
     /// Parses a type parameter list.
-    ///
-    /// # Panics
-    ///
-    /// If the parser isn't positioned at a `[` token.
     ///
     /// See: <https://docs.python.org/3/reference/compound_stmts.html#type-parameter-lists>
     fn parse_type_params(&mut self) -> ast::TypeParams {
         let start = self.node_start();
-        self.bump(TokenKind::Lsqb);
+        self.expect(TokenKind::Lsqb);
 
         let type_params = self.parse_comma_separated_list_into_vec(
             RecoveryContextKind::TypeParams,

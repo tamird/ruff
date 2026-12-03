@@ -169,6 +169,31 @@ pub fn parse_expression_range(
         .into_result()
 }
 
+/// Parses a bracketed type parameter list within `source`, preserving its source ranges.
+///
+/// Uses expression mode and the target version from `options`. Syntax that requires a newer
+/// Python version is reported in [`Parsed::unsupported_syntax_errors`].
+///
+/// ```
+/// use ruff_python_parser::{Mode, ParseOptions, parse_type_params_range};
+/// use ruff_text_size::{Ranged, TextRange};
+///
+/// let source = "# type: [T: str](T) -> T";
+/// let options = ParseOptions::from(Mode::Expression);
+/// let params = parse_type_params_range(source, TextRange::new(8.into(), 16.into()), options)?;
+/// assert_eq!(&source[params.syntax()[0].range()], "T: str");
+/// # Ok::<(), ruff_python_parser::ParseError>(())
+/// ```
+pub fn parse_type_params_range(
+    source: &str,
+    range: TextRange,
+    mut options: ParseOptions,
+) -> Result<Parsed<ruff_python_ast::TypeParams>, ParseError> {
+    options.mode = Mode::Expression;
+    let source = &source[..range.end().to_usize()];
+    Parser::new_starts_at(source, range.start(), options).parse_type_param_list()
+}
+
 /// Parses a Python expression as if it is parenthesized.
 ///
 /// It behaves similarly to [`parse_expression_range`] but allows what would be valid within parenthesis
