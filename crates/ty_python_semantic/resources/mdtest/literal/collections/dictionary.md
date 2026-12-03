@@ -326,14 +326,15 @@ reveal_type(values["a"])  # revealed: int
 
 ## Dictionary constructor argument forms
 
-Positional inputs and keyword unpacking use the dictionary's inferred value type for key access.
+When the positional input and keyword arguments have known keys, a lookup preserves the value
+from the matching entry.
 
 ```py
 positional = dict({"a": 1}, b="value")
-reveal_type(positional["a"])  # revealed: int | str
+reveal_type(positional["a"])  # revealed: Literal[1]
 
 unpacked = dict(a=1, **{"b": "value"})
-reveal_type(unpacked["a"])  # revealed: int | str
+reveal_type(unpacked["a"])  # revealed: Literal[1]
 ```
 
 ## Rejected dictionary constructor assignments
@@ -397,14 +398,16 @@ def _(x: dict[str, int]):
     # error: [invalid-argument-type]
     f2(**x)
 
-def _(x: dict[str, int | str]):
+def _(source: dict[str, int | str]):
+    x = dict(source)
     # error: [invalid-argument-type]
     f1(**x)
 
     x["a"] = 1
     f1(**x)  # ok
 
-def _(x: dict[str, int | str], flag: bool):
+def _(source: dict[str, int | str], flag: bool):
+    x = dict(source)
     if flag:
         x["a"] = 1
 
