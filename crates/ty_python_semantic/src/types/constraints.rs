@@ -1216,6 +1216,20 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
     ) -> (ConstraintSet<'db, 'c>, TypeVarSet<'db>) {
         let builder = self.builder;
         let mut storage = builder.storage.borrow_mut();
+        match self.node.remove_independent_equalities(
+            db,
+            env,
+            &mut storage,
+            to_remove,
+            self.source_order,
+            budget,
+        ) {
+            Ok(Some((node, order))) => {
+                return (ConstraintSet::from_node(builder, node, order), inferable);
+            }
+            Err(_) => return (ConstraintSet::BudgetExceeded, inferable),
+            Ok(None) => {}
+        }
         // A quantified body is false if no assignment to its locals or free variables can
         // satisfy it.
         if storage
@@ -3480,6 +3494,87 @@ impl NodeId {
         }
         let interior = storage.interior_node_data(self);
         Some(interior.constraint)
+    }
+
+    /// An unbounded local with a single concrete equality has a witness independent
+    /// of the other conjuncts. Discard those locals before storing the projected set.
+    fn remove_independent_equalities<'db>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &mut ConstraintSetStorage<'db>,
+        to_remove: TypeVarSet<'db>,
+        source_order: Option<SourceOrderId>,
+        budget: &ConstructionBudget,
+    ) -> Result<Option<(NodeId, Option<SourceOrderId>)>, ProjectionError> {
+        let Some(support) = storage
+            .node_support(self)
+            .filter(|support| support.is_complete())
+        else {
+            return Ok(None);
+        };
+        if !support
+            .iter()
+            .any(|id| storage.typevar_data(id).is_inferable(db, to_remove))
+        {
+            return Ok(None);
+        }
+
+        let mut removed = FxHashSet::default();
+        let mut retained = SmallVec::<[ConstraintId; 4]>::new();
+        let mut node = self;
+        while let Node::Interior(_) = node.node() {
+            let interior = storage.interior_node_data(node);
+            let id = interior.constraint;
+            if interior.if_false != ALWAYS_FALSE || interior.if_uncertain != ALWAYS_FALSE {
+                return Ok(None);
+            }
+            let Some(atom) = storage.constraint_data(id).as_atomic() else {
+                return Ok(None);
+            };
+            budget.visit()?;
+            if storage.constraint_mentions_typevars(db, id, to_remove) {
+                let AtomicConstraint::ConcreteEquivalence(bound) = atom else {
+                    return Ok(None);
+                };
+                if !bound.typevar.is_inferable(db, to_remove)
+                    || bound.typevar.domain(db) != TypeVarDomain::Type
+                    || bound
+                        .typevar
+                        .typevar(db)
+                        .bound_or_constraints(db, env)
+                        .is_some()
+                    || !bound.bound.is_fully_static(db, env)
+                    || storage.constraint_support(id).iter().nth(1).is_some()
+                    || !removed.insert(bound.typevar)
+                {
+                    return Ok(None);
+                }
+            } else {
+                retained.push(id);
+            }
+            node = interior.if_true;
+        }
+        if removed.is_empty() || node != ALWAYS_TRUE {
+            return Ok(None);
+        }
+
+        let node = retained
+            .iter()
+            .rev()
+            .fold(ALWAYS_TRUE, |node, &constraint| {
+                NodeId::with_uncertain(storage, constraint, node, ALWAYS_FALSE, ALWAYS_FALSE)
+            });
+        let retained: FxHashSet<_> = retained.into_iter().collect();
+        let order = storage
+            .calculate_immediate_source_order(source_order)
+            .into_iter()
+            .filter(|id| retained.contains(id))
+            .fold(None, |order, id| {
+                let next = storage.constraint_source_order(id);
+                storage.ordered_source_order(order, Some(next))
+            });
+        Ok(Some((node, order)))
     }
 
     /// Checks whether this BDD represents a single conjunction (of an arbitrary number of

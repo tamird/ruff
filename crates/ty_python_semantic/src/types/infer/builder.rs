@@ -9704,9 +9704,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // Keep the element bounds for a retry if the collection doesn't fit its target.
         // In `xs or [None]`, the fresh list can hold both elements of `xs` and `None`
         // even if the resulting list type isn't assignable to the type of `xs`.
-        let retry_target = tcx
-            .expected_type()
-            .filter(|_| has_element_context && tcx.kind() != TypeContextKind::CollectionPeer);
+        // A symbolic element context contributes to the generic result even when a
+        // concrete element makes the collection incompatible with that context.
+        let retry_target = tcx.expected_type().filter(|_| {
+            has_element_context
+                && tcx.kind() != TypeContextKind::CollectionPeer
+                && !elt_tcx_constraints
+                    .values()
+                    .any(|ty| ty.has_typevar(db, env))
+        });
         let mut element_bounds = [const { Vec::new() }; N];
 
         // Consecutive elements often contribute the same lower bound after literal promotion.
