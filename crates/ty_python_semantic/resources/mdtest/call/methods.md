@@ -919,10 +919,6 @@ class D:
 
     def swap(self) -> None:
         self.method = lambda x, y: y + 1
-        # TODO: Infer the lambda's parameter types by name for keyword-only arguments.
-        # See https://github.com/astral-sh/ty/issues/4935
-        # error: [invalid-assignment]
-        # error: [unsupported-operator]
         self.method = lambda y, x: y + 1
 ```
 
