@@ -3070,7 +3070,13 @@ impl<'db> UpperBound<'db> {
         lower: Type<'db>,
         construction: &ConstructionBudget,
     ) -> Result<bool, ProjectionError> {
-        if self.iter_clauses(source).next().is_none() {
+        // An ordinary assignability check can prove bounds that need no specialization
+        // of the enclosing variables, such as a generic iterator satisfying SupportsNext[Any].
+        // Only ask the constraint solver to choose a common specialization if needed.
+        if self
+            .iter_clauses(source)
+            .all(|clause| lower.is_assignable_to(db, env, clause))
+        {
             return Ok(true);
         }
 
