@@ -123,7 +123,7 @@ use crate::types::infer::builder::named_tuple::NamedTupleKind;
 use crate::types::infer::builder::paramspec_validation::validate_paramspec_components;
 use crate::types::infer::{
     StatementInference, StatementInferenceInner, StatementInferenceInnerExtra, TruthinessAnalyzer,
-    TypeAndRange, TypeContextKind, TypeExpressionFlags, infer_statement_types,
+    TypeAndRange, TypeContextKind, TypeExpressionFlags,
     nearest_enclosing_class, nearest_enclosing_function, original_class_type,
 };
 use crate::types::iteration::{precise_iterable_element_type, refine_dict_snapshot_element_type};
@@ -159,14 +159,14 @@ use crate::types::visitor::{TypeKind, TypeVisitor, walk_non_atomic_type};
 use crate::types::{
     BindingContext, BoundMethodType, BoundTypeVarInstance, CallDunderError, CallableBinding,
     CallableType, ClassType, DeclaredType, DictionaryItems, DynamicType, GeneratorTypeMode,
-    InferenceFlags, InternedConstraintSet, InternedType, IntersectionBuilder, IntersectionType,
+    InferenceFlags, InternedConstraintSet, InternedType, IntersectionBuilder,
     KnownBoundMethodType, KnownClass, KnownInstanceType, KnownUnion, LiteralValueType,
     LiteralValueTypeKind, MemberLookupPolicy, ParamSpecAttrKind, Parameter, Parameters,
     ProgramEnvironment, PropertyDeprecations, SentinelInstance, Signature, SpecialFormType,
     SubclassOfType, Type, TypeAliasType, TypeAndQualifiers, TypeContext, TypeQualifiers,
     TypeVarBoundOrConstraints, TypeVarKind, TypeVarVariance, TypingModule, UnionAccumulator,
     UnionBuilder, UnionType, any_over_type, binding_type,
-    extract_fixed_length_iterable_element_types, infer_complete_scope_types, infer_scope_types,
+    infer_complete_scope_types, infer_scope_types,
     is_discarded_dict_key_assignment, todo_type,
 };
 use crate::{AnalysisSettings, Db, DisplaySettings, FxIndexSet, FxOrderSet, SemanticModel};

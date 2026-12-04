@@ -221,7 +221,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use ty_python_core::{
     BindingWithConstraints, DeclarationWithConstraint, DeclarationsIterator, EvaluationMode,
-    FileScopeId, NarrowingEvaluator, PredicateNarrowingTargets, ScopedDefinitionId, SemanticIndex,
+    FileScopeId, NarrowingEvaluator, ScopedDefinitionId, SemanticIndex,
     Truthiness, UseDefMap,
     ast_ids::HasScopedUseId,
     definition::{BindingsOwner, Definition, DefinitionKind, DefinitionState},

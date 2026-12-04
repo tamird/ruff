@@ -93,7 +93,6 @@ use std::borrow::Cow;
 use std::cell::{Cell, LazyCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::iter;
@@ -125,7 +124,7 @@ use crate::types::visitor::{
 };
 use crate::types::{
     ApplyTypeMappingVisitor, BoundTypeVarInstance, DynamicType, IntersectionType, Type,
-    TypeContext, TypeMapping, TypePair, TypeVarBoundOrConstraints, TypeVarVariance, UnionType,
+    TypeContext, TypeMapping, TypeVarBoundOrConstraints, TypeVarVariance, UnionType,
 };
 use crate::{Db, FxIndexMap, FxIndexSet, FxOrderSet, ProgramEnvironment};
 use resolution::{SolutionType, resolve_merged_solution, resolve_solution};

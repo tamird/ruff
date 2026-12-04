@@ -19,7 +19,7 @@ use crate::reachability::{
 };
 use crate::types::{
     DeclaredType, FunctionBodyDomain, KnownClass, MemberLookupPolicy, Type, TypeAndQualifiers,
-    TypeQualifiers, UnionBuilder, UnionType, binding_type, infer_definition_with_body_domain,
+    TypeQualifiers, UnionType, binding_type, infer_definition_with_body_domain,
     inferred_declaration, is_discarded_dict_key_assignment, may_exist_at_runtime,
 };
 use crate::{Db, FxIndexSet, FxOrderSet};
