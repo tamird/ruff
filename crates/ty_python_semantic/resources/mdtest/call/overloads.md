@@ -1467,6 +1467,74 @@ def _(values: tuple[int] | tuple[str, str]):
     reveal_type(n(lambda value: value, *values))  # revealed: int | str
 ```
 
+### Optimization: Preserve generic callbacks before expansion
+
+A callback can become compatible with an overload when another argument is expanded and its type
+variables are inferred.
+
+`overloaded.pyi`:
+
+```pyi
+from collections.abc import Callable
+from typing import Concatenate, ParamSpec, TypeVar, overload
+
+T = TypeVar("T")
+P = ParamSpec("P")
+
+@overload
+def transform(value: list[T], /, *, render: Callable[Concatenate[T, P], str]) -> str: ...
+@overload
+def transform(prefix: str, value: list[T], /, *, render: Callable[Concatenate[T, P], str]) -> bytes: ...
+
+class Renderer:
+    @overload
+    def render(self, value: list[T], /, *, callback: Callable[[T], str] | Callable[[T, bool], str]) -> str: ...
+    @overload
+    def render(self, prefix: str, value: list[T], /, *, callback: Callable[[T], str] | Callable[[T, bool], str]) -> bytes: ...
+```
+
+```py
+from overloaded import Renderer, transform
+
+def render(value: int) -> str:
+    return str(value)
+
+def wrong(value: int) -> int:
+    return value
+
+def check(arguments: tuple[list[int]] | tuple[str, list[int]], renderer: Renderer) -> None:
+    reveal_type(transform(*arguments, render=render))  # revealed: str | bytes
+    transform(*arguments, render=wrong)  # error: [no-matching-overload]
+
+    reveal_type(renderer.render([1], callback=render))  # revealed: str
+    reveal_type(renderer.render("--values", [1], callback=render))  # revealed: bytes
+    reveal_type(renderer.render(*arguments, callback=render))  # revealed: str | bytes
+    renderer.render(*arguments, callback=wrong)  # error: [no-matching-overload]
+```
+
+### Shared argument context after type expansion
+
+Overloads selected for different expansions can agree on another argument's type context.
+
+```py
+from typing import Protocol, overload
+
+class Callback(Protocol):
+    def __call__(self, *, name: str) -> object: ...
+
+@overload
+def invoke(value: str, callback: Callback) -> str: ...
+@overload
+def invoke(value: list[str], callback: Callback) -> list[str]: ...
+def invoke(value: str | list[str], callback: Callback) -> str | list[str]:
+    return value
+
+def caller(value: str | list[str]) -> None:
+    invoke(value, lambda *, name: reveal_type(name))  # revealed: str
+    # error: [unsupported-operator]
+    invoke(value, lambda *, name: name + 1)
+```
+
 ## Filtering based on variadic arguments
 
 This is step 4 of the overload call evaluation algorithm which specifies that:
@@ -2855,6 +2923,64 @@ reveal_type(result)  # revealed: int
 choose(reveal_type(first()), "x")  # revealed: Never
 ```
 
+### Ambiguous predicate calls
+
+An ambiguous predicate call still returns a boolean. Its gradual result can be assigned to either
+candidate return type. The candidates share the dictionary predicate relationship, while the result
+remains uncertain.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+`predicate.pyi`:
+
+```pyi
+from typing import Any, Literal, overload
+from typing_extensions import TypeIs
+
+@overload
+def is_dictionary[K, V](value: dict[K, V]) -> Literal[True]: ...
+@overload
+def is_dictionary(value: object) -> TypeIs[dict[Any, Any]]: ...
+```
+
+```py
+from typing import Any, Literal
+from typing_extensions import TypeIs
+from ty_extensions import static_assert
+from ty_extensions._internal import TypeOf, is_assignable_to, is_subtype_of
+from predicate import is_dictionary
+
+def check(known: dict[str, int], dynamic: Any, unknown, broad: object, mixed: dict[str, int] | str):
+    reveal_type(is_dictionary(known))  # revealed: Literal[True]
+    # revealed: Unknown & TypeIs[dict[Any, Any] @ dynamic]
+    dynamic_result = reveal_type(is_dictionary(dynamic))
+    # revealed: Unknown & TypeIs[dict[Any, Any] @ unknown]
+    unknown_result = reveal_type(is_dictionary(unknown))
+    static_assert(is_subtype_of(TypeOf[dynamic_result], bool))
+    static_assert(is_subtype_of(TypeOf[unknown_result], bool))
+    static_assert(not is_subtype_of(TypeOf[dynamic_result], Literal[True]))
+    static_assert(not is_subtype_of(TypeOf[unknown_result], Literal[True]))
+    static_assert(is_assignable_to(TypeOf[dynamic_result], Literal[True]))
+    static_assert(is_assignable_to(TypeOf[dynamic_result], TypeIs[dict[Any, Any]]))
+    if dynamic_result:
+        reveal_type(dynamic)  # revealed: Any & dict[Any, Any]
+    else:
+        reveal_type(dynamic)  # revealed: Any & ~Top[dict[Any, Any]]
+    if unknown_result:
+        reveal_type(unknown)  # revealed: Unknown & dict[Any, Any]
+    else:
+        reveal_type(unknown)  # revealed: Unknown & ~Top[dict[Any, Any]]
+    reveal_type(is_dictionary(broad))  # revealed: TypeIs[dict[Any, Any] @ broad]
+    reveal_type(is_dictionary(mixed))  # revealed: TypeIs[dict[Any, Any] @ mixed]
+    if is_dictionary(mixed):
+        reveal_type(mixed)  # revealed: dict[str, int]
+    else:
+        reveal_type(mixed)  # revealed: str
+```
+
 ## Bidirectional Type Inference
 
 ```toml
@@ -3006,4 +3132,124 @@ def takes_str_or_float(x: float): ...
 def takes_str_or_float(x: float | str): ...
 
 takes_str_or_float(round(1.0))
+```
+
+## Shared overload argument contexts
+
+```toml
+[environment]
+python-version = "3.13"
+```
+
+### Different raw annotations with the same callback context
+
+`callbacks.pyi`:
+
+```pyi
+from collections.abc import Callable
+from typing import Literal, overload
+
+@overload
+def invoke[T](tag: Literal["generic"], seed: T, callback: Callable[[T], T], /) -> T: ...
+@overload
+def invoke(tag: Literal["concrete"], seed: int, callback: Callable[[int], int], /) -> int: ...
+@overload
+def reversed_invoke(tag: Literal["concrete"], seed: int, callback: Callable[[int], int], /) -> int: ...
+@overload
+def reversed_invoke[T](tag: Literal["generic"], seed: T, callback: Callable[[T], T], /) -> T: ...
+```
+
+```py
+from callbacks import invoke, reversed_invoke
+from typing import Literal
+
+def check(tag: Literal["generic", "concrete"], seed: int) -> None:
+    invoke(tag, seed, lambda value: reveal_type(value))  # revealed: int
+    reveal_type(invoke(tag, seed, lambda value: value + 1))  # revealed: int
+    reversed_invoke(tag, seed, lambda value: reveal_type(value))  # revealed: int
+    reveal_type(reversed_invoke(tag, seed, lambda value: value + 1))  # revealed: int
+
+    # error: [unsupported-operator]
+    invoke(tag, seed, lambda value: (value + "bad", value)[1])
+    # error: [unsupported-operator]
+    reversed_invoke(tag, seed, lambda value: (value + "bad", value)[1])
+```
+
+### Forwarded and ordinary callback parameters
+
+`callbacks.pyi`:
+
+```pyi
+from collections.abc import Callable
+from typing import Literal, overload
+
+@overload
+def forward[**P, R](tag: Literal["forwarded"], func: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R: ...
+@overload
+def forward(tag: Literal["ordinary"], func: Callable[[Callable[[int], int]], int], callback: Callable[[int], int], /) -> int: ...
+@overload
+def reversed_forward(
+    tag: Literal["ordinary"], func: Callable[[Callable[[int], int]], int], callback: Callable[[int], int], /
+) -> int: ...
+@overload
+def reversed_forward[**P, R](tag: Literal["forwarded"], func: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R: ...
+```
+
+```py
+from callbacks import forward, reversed_forward
+from collections.abc import Callable
+from typing import Literal
+
+def consume(callback: Callable[[int], int]) -> int:
+    return callback(1)
+
+def check(tag: Literal["forwarded", "ordinary"]) -> None:
+    forward(tag, consume, lambda value: reveal_type(value))  # revealed: int
+    reveal_type(forward(tag, consume, lambda value: value + 1))  # revealed: int
+    reversed_forward(tag, consume, lambda value: reveal_type(value))  # revealed: int
+    reveal_type(reversed_forward(tag, consume, lambda value: value + 1))  # revealed: int
+
+    # error: [unsupported-operator]
+    forward(tag, consume, lambda value: (value + "bad", value)[1])
+    # error: [unsupported-operator]
+    reversed_forward(tag, consume, lambda value: (value + "bad", value)[1])
+```
+
+### Different callback contexts retain default inference
+
+`callbacks.pyi`:
+
+```pyi
+from collections.abc import Callable
+from typing import Literal, overload
+
+@overload
+def invoke(tag: Literal["int"], callback: Callable[[int], object], /) -> None: ...
+@overload
+def invoke(tag: Literal["str"], callback: Callable[[str], object], /) -> None: ...
+@overload
+def reversed_invoke(tag: Literal["str"], callback: Callable[[str], object], /) -> None: ...
+@overload
+def reversed_invoke(tag: Literal["int"], callback: Callable[[int], object], /) -> None: ...
+@overload
+def optional_context(tag: Literal["typed"], callback: Callable[[int], object], /) -> None: ...
+@overload
+def optional_context(tag: Literal["untyped"], callback, /) -> None: ...
+@overload
+def reversed_optional_context(tag: Literal["untyped"], callback, /) -> None: ...
+@overload
+def reversed_optional_context(tag: Literal["typed"], callback: Callable[[int], object], /) -> None: ...
+```
+
+```py
+from callbacks import invoke, optional_context, reversed_invoke, reversed_optional_context
+from typing import Literal
+
+def different(tag: Literal["int", "str"]) -> None:
+    invoke(tag, lambda value: reveal_type(value))  # revealed: Unknown
+    reversed_invoke(tag, lambda value: reveal_type(value))  # revealed: Unknown
+
+def absent(tag: Literal["typed", "untyped"]) -> None:
+    optional_context(tag, lambda value: reveal_type(value))  # revealed: Unknown
+    reversed_optional_context(tag, lambda value: reveal_type(value))  # revealed: Unknown
 ```
