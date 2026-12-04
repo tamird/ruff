@@ -389,6 +389,8 @@ static_assert(is_disjoint_from(None, int & ~str))
 Literal types are disjoint when their values or runtime types cannot overlap.
 
 ```pyi
+from collections.abc import Sequence
+from typing import Any
 from typing_extensions import Literal, LiteralString
 from ty_extensions import static_assert, AlwaysFalsy, AlwaysTruthy
 from ty_extensions._internal import TypeOf, is_disjoint_from
@@ -427,6 +429,10 @@ static_assert(not is_disjoint_from(Literal[1], Literal[1]))
 static_assert(not is_disjoint_from(Literal["a"], Literal["a"]))
 static_assert(not is_disjoint_from(Literal["a"], LiteralString))
 static_assert(not is_disjoint_from(Literal["a"], str))
+
+static_assert(not is_disjoint_from(Literal["aa"], Sequence[Literal["a"]]))
+static_assert(is_disjoint_from(Literal["ab"], Sequence[Literal["a"]]))
+static_assert(not is_disjoint_from(Literal[b"a"], Sequence[Any]))
 
 # TODO: No errors
 # error: [static-assert-error]
