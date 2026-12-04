@@ -923,6 +923,23 @@ impl<'db> ReceiverConstraints<'db> {
             self.relations
                 .iter()
                 .when_all(db, checker.constraints, |&(receiver, annotation)| {
+                    // For a fixed receiver and concrete specializations of the same class,
+                    // compare the declared bound directly. An atom on the receiver would let
+                    // the argument checker choose a specialization outside its declared domain.
+                    if checker.inferable == TypeVarSet::None
+                        && let Some(variable) = receiver.as_typevar()
+                        && let Some(bound) = variable.typevar(db).upper_bound(db, checker.env)
+                        && let Some(bound_instance) = bound.as_nominal_instance()
+                        && let Some(annotation_instance) = annotation.as_nominal_instance()
+                        && bound_instance.class_literal(db, checker.env)
+                            == annotation_instance.class_literal(db, checker.env)
+                        && !bound.has_typevar(db, checker.env)
+                        && !annotation.has_typevar(db, checker.env)
+                    {
+                        return assignability
+                            .with_inferable_typevars(TypeVarSet::None)
+                            .check_type_pair(db, bound, annotation);
+                    }
                     assignability.check_type_pair(db, receiver, annotation)
                 })
         })
