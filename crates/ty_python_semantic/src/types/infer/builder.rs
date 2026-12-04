@@ -9274,7 +9274,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     && matches!(tcx, Type::NominalInstance(_))
                     && let Some(specialization) = tcx
                         .known_specialization(db, env, collection_class)
-                        .or_else(|| tcx.specialization_of(db, env, class))
+                        .or_else(|| tcx.specialization_of(db, env, class.as_static()?))
                     && specialization.materialization_kind(db).is_none()
                     && generic_context.variables(db).all(|typevar| {
                         !typevar.is_paramspec(db)
@@ -9592,7 +9592,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                 elt_tys.clone().map(Type::TypeVar).collect_vec(),
                             )
                         } else {
-                            identity_instance
+                            *identity_instance
                         };
                         builder.infer(inference_instance, *constraint).ok()?;
                         if *kind == CollectionUseConstraintKind::Context {
@@ -9645,7 +9645,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                                             db,
                                                             env,
                                                             current,
-                                                            &equivalence_constraints,
+                                                            equivalence_constraints.unlimited(),
                                                         )
                                                         .is_always_satisfied_bounded(
                                                             db,
@@ -13156,7 +13156,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         source_place: &SourcePlace,
         expr_ref: ast::ExprRef,
     ) -> (PlaceAndQualifiers<'db>, ConstraintKeys) {
-        let mode = if self.is_deferred() && self.in_string_annotation() {
+        let mode = if self.in_detached_annotation() {
             PlaceLoadMode::StringAnnotation
         } else if self.is_deferred() {
             PlaceLoadMode::Deferred

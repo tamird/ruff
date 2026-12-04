@@ -1382,7 +1382,7 @@ pub(super) fn infer_body_unpack<'db>(
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|db, id, definition: Definition<'db>, _, _| DefinitionInference::cycle_initial(db, definition, Type::divergent(id)),
+    cycle_initial=|db, id, _, definition: Definition<'db>, _| DefinitionInference::cycle_initial(db, definition, Type::divergent(id)),
     cycle_fn=|db, cycle, previous: &DefinitionInference<'db>, inference: DefinitionInference<'db>, definition: Definition<'db>, _| inference.cycle_normalized(db, previous, cycle, definition),
     heap_size=ruff_memory_usage::heap_size
 )]
@@ -1396,7 +1396,7 @@ pub(super) fn infer_body_definition<'db>(
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|db, id, input: InferExpression<'db>, _, _| super::expression_cycle_initial(db, id, input),
+    cycle_initial=|db, id, _, input: InferExpression<'db>, _| super::expression_cycle_initial(db, id, input),
     cycle_fn=|db, cycle, previous: &ExpressionInference<'db>, inference: ExpressionInference<'db>, input: InferExpression<'db>, _| {
         let (expression, _) = input.into_inner(db);
         inference.cycle_normalized(db, &ProgramEnvironment::from_scope(expression.scope(db)), previous, cycle)
@@ -1413,7 +1413,7 @@ pub(super) fn infer_body_expression<'db>(
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|db, id, statement: StatementInner<'db>, _, _| StatementInferenceInner::cycle_initial(statement.scope(db), Type::divergent(id)),
+    cycle_initial=|db, id, _, statement: StatementInner<'db>, _| StatementInferenceInner::cycle_initial(statement.scope(db), Type::divergent(id)),
     cycle_fn=|db, cycle, previous: &StatementInferenceInner<'db>, inference: StatementInferenceInner<'db>, statement: StatementInner<'db>, _| {
         inference.cycle_normalized(db, &ProgramEnvironment::from_file(statement.program_file(db)), previous, cycle)
     },

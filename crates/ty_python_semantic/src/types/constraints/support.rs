@@ -8,7 +8,7 @@
 use std::ops::{BitOrAssign, ControlFlow, Sub};
 
 use crate::types::constraints::{
-    Constraint, ConstraintSetStorage, NodeId, SolutionLimits, TypeVarId,
+    Constraint, ConstraintId, ConstraintSetStorage, NodeId, SolutionLimits, TypeVarId,
     projection::ProjectionError,
     solutions::Validations,
 };
@@ -32,20 +32,11 @@ pub(super) struct Support {
 const CHUNK_SIZE: usize = usize::BITS as usize;
 
 impl Support {
-    /// Collects free variables, including dependencies in quantified declarations.
-    /// Binder locals contribute to ordinary support but cannot supply ambient assumptions.
-    pub(super) fn free_variables<'db>(
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        storage: &mut ConstraintSetStorage<'db>,
-        node: NodeId,
-        limits: &mut SolutionLimits<'_>,
-    ) -> ControlFlow<ProjectionError, Self> {
-        pub(super) fn close_over_constraints(
+    pub(super) fn close_over_constraints(
         &mut self,
         storage: &ConstraintSetStorage<'_>,
         constraints: impl Iterator<Item = ConstraintId> + Clone,
-    ) -> bool {
+    ) {
         loop {
             let mut any_added = false;
             for constraint in constraints.clone() {
@@ -59,12 +50,21 @@ impl Support {
             }
 
             if !any_added {
-                return false;
+                return;
             }
         }
     }
 
-    fn collect<'db>(
+    /// Collects free variables, including dependencies in quantified declarations.
+    /// Binder locals contribute to ordinary support but cannot supply ambient assumptions.
+    pub(super) fn free_variables<'db>(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &mut ConstraintSetStorage<'db>,
+        node: NodeId,
+        limits: &mut SolutionLimits<'_>,
+    ) -> ControlFlow<ProjectionError, Self> {
+        fn collect<'db>(
             db: &'db dyn Db,
             env: &ProgramEnvironment<'db>,
             storage: &mut ConstraintSetStorage<'db>,
@@ -179,6 +179,12 @@ impl Support {
                 Some(TypeVarId::from_usize(chunk_start + index))
             })
         })
+    }
+
+    fn contains_more_than(&self, other: &Self) -> bool {
+        let lhs = self.iter_chunks();
+        let rhs = other.iter_chunks().chain(std::iter::repeat(0));
+        std::iter::zip(lhs, rhs).any(|(lhs, rhs)| (lhs & !rhs) != 0)
     }
 
     /// Returns whether this support contains any type variables in common with `other`.

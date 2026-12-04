@@ -1866,7 +1866,7 @@ impl<'db> Signature<'db> {
     fn supports_overload_aggregation(&self, db: &'db dyn Db, inferable: TypeVarSet<'db>) -> bool {
         !self.is_paramspec_value()
             && self.receiver_constraints().is_none_or(|constraints| {
-                !constraints.impossible
+                !constraints.blocked
                     && constraints.relations.iter().all(|&(receiver, annotation)| {
                         ReceiverConstraints::is_trivial(receiver, annotation, |var| {
                             var.is_inferable(db, inferable)
@@ -2269,26 +2269,11 @@ impl<'db> Signature<'db> {
             return Some(CallableSignature::single(self.clone()));
         };
 
-        let constraints = ConstraintSetBuilder::new();
         let receiver_assignability = receiver_constraints.owned_assignability(db, env);
-        let when = constraints.load(db, env, &receiver_assignability);
         let inferable = self.inferable_typevars(db);
         let constraints = ConstraintSetBuilder::new();
         let budget = ConstructionBudget::default();
-        let build = constraints.with_budget(&budget);
-        let when = receiver_constraints.when_assignable(db, env, build, |receiver, annotation| {
-            // A stand-alone receiver check has no active signature comparison to reuse.
-            let Some(when) = receiver.inference_relation(
-                db,
-                env,
-                annotation,
-                inferable,
-                ConstraintProvenance::INFERRED,
-            ) else {
-                return ConstraintSet::BudgetExceeded;
-            };
-            build.load_with_provenance(db, env, &when, ConstraintProvenance::INFERRED)
-        });
+        let when = constraints.with_budget(&budget).load(db, env, &receiver_assignability);
 
         match when.try_solution_count_up_to(db, env, inferable, 2, &budget) {
             Ok(Some(0)) => return None,
@@ -3889,7 +3874,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             && target.supports_specialization(db, |ty| ty.is_fully_static_except_any(db, env))
             && let Some(proved) = self.check_source_specialization(db, source, target)
         {
-            return ConstraintSet::from_bool(self.constraints, proved);
+            return ConstraintSet::from_bool(self.constraints.builder, proved);
         }
 
         let signature_typevars = |signature: &Signature<'db>| {
@@ -4007,7 +3992,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             && when.is_trivially_never_satisfied()
             && let Some(proved) = self.check_source_specialization(db, source, target)
         {
-            return ConstraintSet::from_bool(self.constraints, proved);
+            return ConstraintSet::from_bool(self.constraints.builder, proved);
         }
 
         // But the caller does not need to consider those extra typevars. Whatever constraint set
@@ -4204,6 +4189,30 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             && output.as_union()?.elements(db).contains(&parameter)
             && slot.variance(db) == TypeVarVariance::Invariant)
             .then_some((output, expected))
+    }
+
+    fn check_paramspec_equivalence(
+        &self,
+        db: &'db dyn Db,
+        source: BoundTypeVarInstance<'db>,
+        target: BoundTypeVarInstance<'db>,
+    ) -> ConstraintSet<'db, 'c> {
+        let (subject, bound) = if source.is_inferable(db, self.inferable) {
+            (source, target)
+        } else if target.is_inferable(db, self.inferable) {
+            (target, source)
+        } else {
+            return self.when(source.is_same_typevar_as(db, target));
+        };
+        ConstraintSet::constrain_typevar_equivalence_bound(
+            db,
+            self.env,
+            self.constraints,
+            self.provenance,
+            self.inferable,
+            subject,
+            Type::TypeVar(bound),
+        )
     }
 
     fn check_paramspec_return_pair(
@@ -4525,6 +4534,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     env,
                     self.constraints,
                     self.provenance,
+                    self.inferable,
                     target.keyword_parameters(db),
                     shape,
                 ),

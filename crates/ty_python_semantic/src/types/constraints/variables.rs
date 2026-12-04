@@ -1155,7 +1155,7 @@ impl<'db> ConcreteEquivalenceBound<'db> {
                 MappedAtomicConstraint::Equivalence(self.provenance, typevar, bound)
             }
             _ => MappedAtomicConstraint::Relation(
-                subject.when_constraint_set_equivalent_to_owned(db, env, bound),
+                subject.when_constraint_set_equivalent_to_owned(db, env, bound, TypeVarSet::None),
             ),
         }
     }
@@ -1423,7 +1423,7 @@ impl<'db> TypeVarEquivalenceBound<'db> {
                 MappedAtomicConstraint::Equivalence(self.provenance, right_typevar, left)
             }
             _ => MappedAtomicConstraint::Relation(
-                left.when_constraint_set_equivalent_to_owned(db, env, right),
+                left.when_constraint_set_equivalent_to_owned(db, env, right, TypeVarSet::None),
             ),
         }
     }

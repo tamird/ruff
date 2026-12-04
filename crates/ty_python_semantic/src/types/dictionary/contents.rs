@@ -3030,7 +3030,7 @@ pub(crate) fn fresh_argument_items<'db>(
     if target.id != name.id || !symbol.is_local() || symbol.is_reassigned() {
         return None;
     }
-    let [definition] = index.try_definitions(db, target.into())? else {
+    let [definition] = index.try_definitions(db, target)? else {
         return None;
     };
     let ContentsValue::Mapping(mut mapping) =

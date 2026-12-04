@@ -3789,7 +3789,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                     for (identity, variable) in self.generic_context.variables_inner(db) {
                         if let Some(ty) = merged_types.get_mut(identity) {
                             *ty = self
-                                .remove_inferable_typevar_artifacts_from_solution(*variable, *ty);
+                                .remove_inferable_typevar_artifacts_from_solution(variable.variable, *ty);
                         }
                     }
                 }

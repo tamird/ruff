@@ -1920,9 +1920,8 @@ impl<'db> ConstraintSetStorage<'db> {
         // Type mappings use a builder to rebuild related constraints. Move this storage into
         // that existing interface, retaining its arenas and memoization tables, and restore it
         // before exposing any rebuilt IDs.
-        let builder = ConstraintSetBuilder {
-            storage: RefCell::new(std::mem::take(self)),
-        };
+        let builder = ConstraintSetBuilder::new();
+        *builder.storage.borrow_mut() = std::mem::take(self);
         let mapped = ConstraintSet::from_node(&builder, body, source_order)
             .apply_type_mapping_impl(
                 db,
@@ -1933,7 +1932,7 @@ impl<'db> ConstraintSetStorage<'db> {
         let mapped = mapped.diagram().expect("unlimited construction");
         let body = mapped.node;
         let source_order = mapped.source_order;
-        *self = builder.storage.into_inner();
+        *self = std::mem::take(&mut *builder.storage.borrow_mut());
 
         let Some(existential) = ExistentialBound::new(self, provenance, locals, body, source_order)
         else {

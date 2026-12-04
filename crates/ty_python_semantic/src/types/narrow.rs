@@ -325,7 +325,7 @@ pub(super) fn native_type_test_truthiness<'db>(
         return None;
     }
     let constraints = ConstraintSetBuilder::new();
-    let disjoint = subject.when_disjoint_from(db, &env, target, &constraints, TypeVarSet::None);
+    let disjoint = subject.when_disjoint_from(db, &env, target, constraints.unlimited(), TypeVarSet::None);
     if disjoint.is_always_satisfied_bounded(db, &env, TypeVarSet::None) != Some(true) {
         return None;
     }
@@ -5465,17 +5465,17 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         {
             for (expr, other) in [(left, right), (right, left)] {
                 if let ast::Expr::Attribute(attribute) = expr
-                    && let Some((place, constraint)) = self.narrow_nominal_attribute(
-                        inference.expression_type(&*attribute.value),
-                        &attribute.value,
-                        attribute.attr.id(),
+                    && let Some(attribute_constraints) = self.narrow_nominal_attribute(
+                        inference,
+                        attribute,
                         inference.expression_type(other),
                         *operator,
                         is_positive,
+                        None,
                     )
                     && !rebound_after(&attribute.value)
                 {
-                    insert_narrowing_constraint(&mut constraints, place, constraint);
+                    merge_constraints_and(&mut constraints, attribute_constraints);
                 }
             }
         }

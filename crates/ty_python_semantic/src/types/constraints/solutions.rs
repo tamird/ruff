@@ -356,7 +356,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         atoms: &[AtomicConstraintId],
     ) -> ControlFlow<ProjectionError, bool> {
         for atom in atoms {
-            if !path.assume(
+            if !continue_if_ok(path.assume(
                 db,
                 env,
                 storage,
@@ -364,7 +364,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 atom.when_false(),
                 self.unspecialized_type_var_policy,
                 self.limits.construction,
-            ).continue_ok()? {
+            ))? {
                 return ControlFlow::Continue(false);
             }
         }
@@ -1532,9 +1532,8 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         for (candidate, locals, (node, source_order)) in witnesses {
             // Reuse normal bound selection and specialization in the same arenas. A witness
             // can mention rigid outer variables, but only scoped locals may be substituted.
-            let builder = ConstraintSetBuilder {
-                storage: RefCell::new(std::mem::take(storage)),
-            };
+            let builder = ConstraintSetBuilder::new();
+            *builder.storage.borrow_mut() = std::mem::take(storage);
             let replay = (|| {
                 let selected: Option<Vec<_>> = candidate
                     .typevars
@@ -1608,7 +1607,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 let replay = replay.diagram().ok()?;
                 Some((replay.node, replay.source_order))
             })();
-            *storage = builder.storage.into_inner();
+            *storage = std::mem::take(&mut *builder.storage.borrow_mut());
             let Some((replay, source_order)) = replay else {
                 continue;
             };
@@ -2322,7 +2321,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 ConstraintProvenance::VALIDITY,
                 bound_typevar,
                 witness,
-            )?;
+            );
             let equality = storage.intern_atomic_constraint(db, env, equality.into());
             this.visit_constraints_and_then(
                 db,
@@ -3300,10 +3299,10 @@ impl<'db> Validations<'db> {
                 db,
                 env,
                 storage,
+                TypeVarSet::None,
                 &mut dependencies,
                 &mut seen,
                 bound_typevar,
-                TypeVarSet::None,
             );
         }
         result

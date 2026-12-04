@@ -665,7 +665,7 @@ impl<'db> Type<'db> {
         env: &ProgramEnvironment<'db>,
         target: Type<'db>,
     ) -> bool {
-        self.when_constraint_set_assignable_to_owned(db, env, target)
+        self.when_constraint_set_assignable_to_owned(db, env, target, TypeVarSet::None)
             .query(|_constraints, when| when.is_always_satisfied(db, env, TypeVarSet::None))
     }
 
@@ -1605,6 +1605,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             typevar_evaluation: TypeVarEvaluation::Eager,
             provenance: self.provenance,
             context_tree: None,
+            protocol_comparison: self.protocol_comparison,
             perform_expensive_checks: true,
             visitors: self.visitors,
             materialization_visitor: self.materialization_visitor,
@@ -3201,7 +3202,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                     // original receiver may still bind `Self` to this type variable. Suppress
                     // the failed bound's error context when trying that second proof.
                     let through_bound = self.without_context_collection(|| {
-                        self.check_source_typevar_bounds(db, bound_or_constraints, target)
+                        self.check_source_typevar_bounds(db, source, bound_or_constraints, target)
                     });
                     if through_bound.is_never_satisfied(db, env, self.inferable) {
                         self.with_recursion_guard(db, source, target, || {

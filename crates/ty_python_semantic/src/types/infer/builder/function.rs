@@ -248,7 +248,7 @@ impl<'db> ExpectedReturnType<'db> {
         }
         let builder = ConstraintSetBuilder::new();
         constraints.elements(db).iter().all(|&constraint| {
-            ty.has_relation_to(db, env, constraint, &builder, TypeVarSet::None, relation)
+            ty.has_relation_to(db, env, constraint, builder.unlimited(), TypeVarSet::None, relation)
                 .is_always_satisfied(db, env, TypeVarSet::None)
                 || is_unreachable(Type::TypeVar(variable), constraint)
         })
@@ -271,10 +271,10 @@ impl<'db> ExpectedReturnType<'db> {
         let builder = ConstraintSetBuilder::new();
 
         let check =
-            |target| ty.has_relation_to(db, env, target, &builder, TypeVarSet::None, relation);
+            |target| ty.has_relation_to(db, env, target, builder.unlimited(), TypeVarSet::None, relation);
 
         check(self.public)
-            .or(db, &builder, || check(self.lexical))
+            .or(db, builder.unlimited(), || check(self.lexical))
             .is_always_satisfied(db, env, TypeVarSet::None)
     }
 }
