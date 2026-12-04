@@ -1488,59 +1488,49 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         let negative_scopes_from = self.negative_scopes.len();
         let previous_incomplete = std::mem::take(&mut self.incomplete);
         let witnesses = RefCell::new(Vec::new());
-        let result = self.visit_domains_and_then(
+        // Collect body evidence before choosing a local's declared constraint. A caller variable
+        // with matching choices can witness the body without committing to one concrete choice.
+        let result = self.visit_node_and_then(
             db,
             env,
             storage,
             path,
-            &validations,
+            Polarity::Positive,
+            body,
+            &never_cache,
+            &never_prune,
             &|this, storage, path| {
-                this.visit_node_and_then(
+                this.validate_satisfied_path(
                     db,
                     env,
                     storage,
                     path,
-                    Polarity::Positive,
-                    body,
-                    &never_cache,
-                    &never_prune,
+                    Some(&validations),
                     &|this, storage, path| {
-                        this.validate_satisfied_path(
+                        let locals = &this.positive_locals - &previous_locals;
+                        let locals = TypeVarSet::from_typevars(
+                            db,
+                            locals.iter().map(|id| storage.typevar_data(id)),
+                        );
+                        let Some(pending) = this.pending_candidate_solution(
                             db,
                             env,
                             storage,
                             path,
-                            Some(&validations),
-                            &|this, storage, path| {
-                                let locals = &this.positive_locals - &previous_locals;
-                                let locals = TypeVarSet::from_typevars(
-                                    db,
-                                    locals.iter().map(|id| storage.typevar_data(id)),
-                                );
-                                let Some(pending) = this.pending_candidate_solution(
-                                    db,
-                                    env,
-                                    storage,
-                                    path,
-                                    locals,
-                                    &Support::default(),
-                                    None,
-                                )?
-                                else {
-                                    return ControlFlow::Continue(());
-                                };
-                                this.limits.satisfied_path().map_break(Break::Limits)?;
-                                let relation = continue_if_ok(this.signed_path(
-                                    storage,
-                                    path,
-                                    negative_scopes_from,
-                                ))?;
-                                witnesses
-                                    .borrow_mut()
-                                    .push((pending.candidate, locals, relation));
-                                ControlFlow::Continue(())
-                            },
-                        )
+                            locals,
+                            &Support::default(),
+                            None,
+                        )?
+                        else {
+                            return ControlFlow::Continue(());
+                        };
+                        this.limits.satisfied_path().map_break(Break::Limits)?;
+                        let relation =
+                            continue_if_ok(this.signed_path(storage, path, negative_scopes_from))?;
+                        witnesses
+                            .borrow_mut()
+                            .push((pending.candidate, locals, relation));
+                        ControlFlow::Continue(())
                     },
                 )
             },
