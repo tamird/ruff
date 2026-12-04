@@ -4410,6 +4410,7 @@ impl<'db> CandidateTypeVarSolver<'db> {
     /// Finalizes the lower and upper bounds that have been accumulated for this typevar. Returns
     /// `None` if the accumulated bounds are not compatible with each other (e.g. if the lower
     /// bound is not assignable to the upper bound).
+    #[expect(clippy::too_many_arguments)]
     fn finish(
         self,
         db: &'db dyn Db,
@@ -4417,6 +4418,7 @@ impl<'db> CandidateTypeVarSolver<'db> {
         storage: &mut ConstraintSetStorage<'db>,
         bound_typevar: BoundTypeVarInstance<'db>,
         inferable: TypeVarSet<'db>,
+        bound_variables: TypeVarSet<'db>,
         construction: &ConstructionBudget,
     ) -> Result<Option<CandidateTypeVarSolution<'db>>, ProjectionError> {
         let Self {
@@ -4503,7 +4505,7 @@ impl<'db> CandidateTypeVarSolver<'db> {
                 db,
                 env,
                 storage,
-                inferable,
+                bound_variables,
                 EvidenceSource::All,
                 lower,
                 construction,

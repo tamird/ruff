@@ -2873,6 +2873,14 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             }
         }
 
+        // Scoped paths are replayed with the full caller conditions. Reject a bound here
+        // only if it cannot hold for any assignment, even when it constrains a caller variable.
+        let bound_variables =
+            if self.positive_locals.iter().next().is_some() || !self.negative_scopes.is_empty() {
+                TypeVarSet::All
+            } else {
+                inferable
+            };
         let mut violations = Vec::new();
         let mut typevars = Vec::with_capacity(mappings.len());
         for (typevar, solver) in mappings {
@@ -2883,6 +2891,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 storage,
                 bound_typevar,
                 inferable,
+                bound_variables,
                 self.limits.construction,
             ))?
             else {

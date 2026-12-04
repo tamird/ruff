@@ -2007,7 +2007,7 @@ def different_rows[**Q, **R](left: Injected[Q], right: Injected[R]) -> Injected[
         file.file(&db),
         &[
             ("invalid-argument-type", "callback"),
-            ("invalid-explicit-return", "shared(left, right)"),
+            ("invalid-argument-type", "right"),
         ],
     );
     let module = parsed_module(&db, file.python_file(&db)).load(&db);
