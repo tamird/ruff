@@ -1,0 +1,5 @@
+---
+source: crates/ty_python_semantic/src/types/infer/body_domain.rs
+expression: "ConciseRenderer::new(&db,\n&DisplayDiagnosticConfig::new(\"ty\")).display(&diagnostics).to_string()"
+---
+src/body.py:7:12: error[invalid-explicit-return] Return type does not match returned value: expected `int`, found `Literal[b"wrong"]`

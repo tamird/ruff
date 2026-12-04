@@ -1,22 +1,25 @@
 //! The different conditions that can be checked by an interior node in a constraint set BDD
 #![expect(dead_code)]
 
+use std::borrow::Cow;
 use std::fmt::Display;
 use std::marker::PhantomData;
 
-use itertools::Either;
+use itertools::{Either, Itertools};
 use salsa::plumbing::AsId;
 
-use crate::types::Type;
+use crate::types::constraints::support::Support;
 use crate::types::constraints::{
     ALWAYS_FALSE, ALWAYS_TRUE, ConstraintSetStorage, ConstructionBudget, Node, NodeId,
     ProjectionError, SourceOrderId, max_constructor_and_typevar_depth, wobble_index,
+    ConstraintSet, ConstraintSetBuilder, OwnedConstraintSet,
 };
 use crate::types::typevar::{BoundTypeVarInstance, TypeVarDomain, TypeVarSet};
+use crate::types::{ApplyTypeMappingVisitor, DynamicType, Type, TypeContext, TypeMapping};
 use crate::{Db, ProgramEnvironment};
 
 /// The solver policy for handling unspecialized type variables as inference evidence.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, salsa::SalsaValue)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) enum UnspecializedTypeVarPolicy {
     Retain,
     Ignore,
@@ -118,6 +121,7 @@ pub(super) struct UnsatisfiableBound;
 #[derive(Clone, Debug, Eq, Hash, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) enum Constraint<'db> {
     Atomic(AtomicConstraint<'db>),
+    Existential(ExistentialBound),
 }
 
 impl<'db> Constraint<'db> {
@@ -155,14 +159,49 @@ impl<'db> Constraint<'db> {
         Ok((node, source_order))
     }
 
+    pub(super) fn as_atomic(&self) -> Option<AtomicConstraint<'db>> {
+        match self {
+            Constraint::Atomic(atomic) => Some(*atomic),
+            Constraint::Existential(_) => None,
+        }
+    }
+
+    pub(super) fn apply_type_mapping_impl(
+        &self,
+        db: &'db dyn Db,
+        builder: &ConstraintSetBuilder<'db>,
+        type_mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> (NodeId, Option<SourceOrderId>) {
+        match self {
+            Constraint::Atomic(atomic) => {
+                atomic.apply_type_mapping_impl(db, builder, type_mapping, tcx, visitor)
+            }
+            Constraint::Existential(existential) => {
+                existential.apply_type_mapping_impl(db, builder, type_mapping, tcx, visitor)
+            }
+        }
+    }
+
+    pub(super) fn types(&self) -> impl Iterator<Item = Type<'db>> {
+        self.as_atomic()
+            .into_iter()
+            .flat_map(AtomicConstraint::types)
+    }
+
     pub(super) fn display<'a>(
         &'a self,
         db: &'db dyn Db,
         env: &'a ProgramEnvironment<'db>,
+        storage: &'a ConstraintSetStorage<'db>,
         holds: Option<bool>,
     ) -> impl Display + 'a {
         std::fmt::from_fn(move |f| match self {
             Constraint::Atomic(atomic) => atomic.display(db, env, holds).fmt(f),
+            Constraint::Existential(existential) => {
+                existential.display(db, env, storage, holds).fmt(f)
+            }
         })
     }
 }
@@ -188,6 +227,73 @@ pub(super) enum AtomicConstraint<'db> {
     TypeVarEquivalence(TypeVarEquivalenceBound<'db>),
 }
 
+/// A mapped atom before variable bounds have been normalized into constraints.
+pub(super) enum MappedAtomicConstraint<'db> {
+    Lower(ConstraintProvenance, BoundTypeVarInstance<'db>, Type<'db>),
+    Upper(ConstraintProvenance, BoundTypeVarInstance<'db>, Type<'db>),
+    Equivalence(ConstraintProvenance, BoundTypeVarInstance<'db>, Type<'db>),
+    Relation(Cow<'db, OwnedConstraintSet<'db>>),
+}
+
+impl<'db> MappedAtomicConstraint<'db> {
+    fn load(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &mut ConstraintSetStorage<'db>,
+    ) -> (NodeId, Option<SourceOrderId>) {
+        // Mapping an owned type has no caller-supplied construction budget.
+        let budget = &ConstructionBudget::Unlimited;
+        match self {
+            Self::Lower(provenance, typevar, bound) => Constraint::new_nodes(
+                db,
+                env,
+                storage,
+                AtomicConstraint::new_lower_bound(db, provenance, typevar, bound, TypeVarSet::None),
+                budget,
+            ),
+            Self::Upper(provenance, typevar, bound) => Constraint::new_nodes(
+                db,
+                env,
+                storage,
+                AtomicConstraint::new_upper_bound(db, env, provenance, typevar, bound, TypeVarSet::None),
+                budget,
+            ),
+            Self::Equivalence(provenance, typevar, bound) => Constraint::new_nodes(
+                db,
+                env,
+                storage,
+                AtomicConstraint::new_equivalence_bound(db, env, provenance, typevar, bound, TypeVarSet::None),
+                budget,
+            ),
+            Self::Relation(relation) => storage.load(db, env, &relation, budget),
+        }
+        .expect("unlimited construction budget")
+    }
+
+    /// Tests whether the root of a mapped atom proves the given value without traversing a
+    /// cached relation. A false result leaves the value unproved.
+    pub(super) fn proves_value_from_root(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        value: bool,
+    ) -> bool {
+        match self {
+            Self::Relation(relation) => relation.query(|builder, relation| {
+                relation
+                    .node
+                    .proves_value_from_root(db, &builder.storage.borrow(), value)
+            }),
+            mapped => {
+                let mut storage = ConstraintSetStorage::default();
+                let (node, _) = mapped.load(db, env, &mut storage);
+                node.proves_value_from_root(db, &storage, value)
+            }
+        }
+    }
+}
+
 impl<'db> From<AtomicConstraint<'db>> for Constraint<'db> {
     fn from(atomic: AtomicConstraint<'db>) -> Constraint<'db> {
         Constraint::Atomic(atomic)
@@ -207,6 +313,10 @@ impl<'db> AtomicConstraint<'db> {
     ) -> impl Iterator<Item = Result<Self, UnsatisfiableBound>> {
         let choose_lower_bound = move |bound: Type<'db>| {
             let bound = Self::normalize_bound(db, typevar, bound);
+            // A provisional contextual slot provides no evidence for this bound.
+            if bound == Type::Dynamic(DynamicType::UnspecializedTypeVar) {
+                return None;
+            }
             match bound {
                 // Two identical typevars must always solve to the same type, so it is not useful to
                 // have a lower bound that is the typevar being constrained.
@@ -285,6 +395,9 @@ impl<'db> AtomicConstraint<'db> {
     ) -> impl Iterator<Item = Result<Self, UnsatisfiableBound>> {
         let choose_upper_bound = move |bound: Type<'db>| {
             let bound = Self::normalize_bound(db, typevar, bound);
+            if bound == Type::Dynamic(DynamicType::UnspecializedTypeVar) {
+                return None;
+            }
             match bound {
                 // Two identical typevars must always solve to the same type, so it is not useful to
                 // have an upper bound that is the typevar being constrained.
@@ -373,6 +486,7 @@ impl<'db> AtomicConstraint<'db> {
 
         let normalized_bound = Self::normalize_bound(db, typevar, bound);
         let constraint = match normalized_bound {
+            Type::Dynamic(DynamicType::UnspecializedTypeVar) => None,
             // Two identical typevars must always solve to the same type, so it is not useful to
             // have an equivalence bound that is the typevar being constrained.
             Type::TypeVar(bound_typevar) if typevar.is_same_typevar_as(db, bound_typevar) => None,
@@ -743,6 +857,29 @@ impl<'db> ConcreteLowerBound<'db> {
         }
     }
 
+    fn apply_type_mapping_impl(
+        self,
+        db: &'db dyn Db,
+        type_mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> MappedAtomicConstraint<'db> {
+        let env = visitor.env;
+        let subject =
+            Type::TypeVar(self.typevar).apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+        let bound = self
+            .bound
+            .apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+        match subject {
+            Type::TypeVar(typevar) => {
+                MappedAtomicConstraint::Lower(self.provenance, typevar, bound)
+            }
+            _ => MappedAtomicConstraint::Relation(
+                bound.when_constraint_set_assignable_to_owned(db, env, subject),
+            ),
+        }
+    }
+
     fn display<'a>(
         self,
         db: &'db dyn Db,
@@ -832,6 +969,29 @@ impl<'db> ConcreteUpperBound<'db> {
         }
     }
 
+    fn apply_type_mapping_impl(
+        self,
+        db: &'db dyn Db,
+        type_mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> MappedAtomicConstraint<'db> {
+        let env = visitor.env;
+        let subject =
+            Type::TypeVar(self.typevar).apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+        let bound = self
+            .bound
+            .apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+        match subject {
+            Type::TypeVar(typevar) => {
+                MappedAtomicConstraint::Upper(self.provenance, typevar, bound)
+            }
+            _ => MappedAtomicConstraint::Relation(
+                subject.when_constraint_set_assignable_to_owned(db, env, bound),
+            ),
+        }
+    }
+
     fn display<'a>(
         self,
         db: &'db dyn Db,
@@ -914,6 +1074,29 @@ impl<'db> ConcreteEquivalenceBound<'db> {
             typevar,
             bound,
             _phantom: PhantomData,
+        }
+    }
+
+    fn apply_type_mapping_impl(
+        self,
+        db: &'db dyn Db,
+        type_mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> MappedAtomicConstraint<'db> {
+        let env = visitor.env;
+        let subject =
+            Type::TypeVar(self.typevar).apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+        let bound = self
+            .bound
+            .apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+        match subject {
+            Type::TypeVar(typevar) => {
+                MappedAtomicConstraint::Equivalence(self.provenance, typevar, bound)
+            }
+            _ => MappedAtomicConstraint::Relation(
+                subject.when_constraint_set_equivalent_to_owned(db, env, bound),
+            ),
         }
     }
 
@@ -1018,6 +1201,30 @@ impl<'db> TypeVarRangeBound<'db> {
             left,
             right,
             _phantom: PhantomData,
+        }
+    }
+
+    fn apply_type_mapping_impl(
+        self,
+        db: &'db dyn Db,
+        type_mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> MappedAtomicConstraint<'db> {
+        let env = visitor.env;
+        let left = Type::TypeVar(self.left).apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+        let right =
+            Type::TypeVar(self.right).apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+        match (left, right) {
+            (Type::TypeVar(left_typevar), _) => {
+                MappedAtomicConstraint::Upper(self.provenance, left_typevar, right)
+            }
+            (_, Type::TypeVar(right_typevar)) => {
+                MappedAtomicConstraint::Lower(self.provenance, right_typevar, left)
+            }
+            _ => MappedAtomicConstraint::Relation(
+                left.when_constraint_set_assignable_to_owned(db, env, right),
+            ),
         }
     }
 
@@ -1137,6 +1344,30 @@ impl<'db> TypeVarEquivalenceBound<'db> {
         TypeVarEquivalenceDirectedView(self, true)
     }
 
+    fn apply_type_mapping_impl(
+        self,
+        db: &'db dyn Db,
+        type_mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> MappedAtomicConstraint<'db> {
+        let env = visitor.env;
+        let left = Type::TypeVar(self.left).apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+        let right =
+            Type::TypeVar(self.right).apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+        match (left, right) {
+            (Type::TypeVar(left_typevar), _) => {
+                MappedAtomicConstraint::Equivalence(self.provenance, left_typevar, right)
+            }
+            (_, Type::TypeVar(right_typevar)) => {
+                MappedAtomicConstraint::Equivalence(self.provenance, right_typevar, left)
+            }
+            _ => MappedAtomicConstraint::Relation(
+                left.when_constraint_set_equivalent_to_owned(db, env, right),
+            ),
+        }
+    }
+
     fn display(self, db: &'db dyn Db, holds: Option<bool>) -> impl Display {
         let equality_sign = match holds {
             Some(true) => "=",
@@ -1198,3 +1429,112 @@ impl<'db> ProvidesTypeVarBound<'db> for TypeVarEquivalenceDirectedView<'db> {
 
 impl<'db> ProvidesTypeVarRangeBound<'db> for TypeVarEquivalenceDirectedView<'db> {}
 impl<'db> ProvidesTypeVarEquivalenceBound<'db> for TypeVarEquivalenceDirectedView<'db> {}
+
+/// Encodes an existential quantifier, `∃ locals • body`, where `locals` is a set of typevars and
+/// `body` is another BDD. This checks whether there is _any_ assignment of `locals` where `body`
+/// holds.
+///
+/// This is a constraint, so it appears as part of a larger, containing BDD, and has outgoing
+/// `if_true`, `if_false`, and `if_uncertain` edges just like any other BDD node. That means the
+/// overall interpretation of a BDD node with an existential constraint is
+///
+/// ```text
+/// (∃ locals • body)? if_true: if_uncertain: if_false
+/// ```
+///
+/// So _if_ there is any assignment of `locals` where `body` holds, `if_true ∨ if_uncertain` must
+/// also hold; if there is _no_ assignment of `locals` where `body` holds,
+/// `if_false ∨ if_uncertain` must hold.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct ExistentialBound {
+    pub(super) provenance: ConstraintProvenance,
+    pub(super) locals: Support,
+    pub(super) body: NodeId,
+    pub(super) source_order: Option<SourceOrderId>,
+    // Always construct via the `new` method
+    _phantom: PhantomData<()>,
+}
+
+impl ExistentialBound {
+    pub(super) fn new(
+        storage: &ConstraintSetStorage<'_>,
+        provenance: ConstraintProvenance,
+        locals: Support,
+        body: NodeId,
+        source_order: Option<SourceOrderId>,
+    ) -> Option<Self> {
+        // If the body does not mention locals, then the existential isn't needed; it would be
+        // satisfied exactly when the body is satisfied.
+        let body_support = storage.node_support(body);
+        if body_support.is_none_or(|body_support| !locals.overlaps_with(body_support)) {
+            return None;
+        }
+
+        Some(Self {
+            provenance,
+            locals,
+            body,
+            source_order,
+            _phantom: PhantomData,
+        })
+    }
+
+    fn apply_type_mapping_impl<'db>(
+        &self,
+        db: &'db dyn Db,
+        builder: &ConstraintSetBuilder<'db>,
+        type_mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> (NodeId, Option<SourceOrderId>) {
+        let env = visitor.env;
+        let body = ConstraintSet::from_node(builder, self.body, self.source_order)
+            .apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+
+        let mut storage = builder.storage.borrow_mut();
+        let locals = Support::from_typevars(self.locals.iter().filter_map(|typevar| {
+            let bound_typevar = storage.typevar_data(typevar);
+            let mapped = Type::TypeVar(bound_typevar)
+                .apply_type_mapping_impl(db, type_mapping, tcx, visitor)
+                .as_typevar()?;
+            Some(storage.intern_typevar(db, mapped))
+        }));
+
+        storage.quantify(
+            db,
+            env,
+            self.provenance,
+            &locals,
+            body.node,
+            body.source_order,
+        )
+    }
+
+    fn display<'a, 'db>(
+        &'a self,
+        db: &'db dyn Db,
+        env: &'a ProgramEnvironment<'db>,
+        storage: &'a ConstraintSetStorage<'db>,
+        holds: Option<bool>,
+    ) -> impl Display + 'a {
+        let range_prefix = match holds {
+            Some(true) => "",
+            Some(false) => "¬",
+            None => "?",
+        };
+        std::fmt::from_fn(move |f| {
+            write!(
+                f,
+                "{range_prefix}(∃ {} • {})",
+                self.locals
+                    .iter()
+                    .map(|typevar| {
+                        let bound_typevar = storage.typevar_data(typevar);
+                        bound_typevar.identity(db).display(db)
+                    })
+                    .format(", "),
+                self.body.display(db, env, storage),
+            )
+        })
+    }
+}

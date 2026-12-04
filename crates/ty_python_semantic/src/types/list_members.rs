@@ -30,7 +30,7 @@ use ty_python_core::{
 
 /// Iterate over all declarations and bindings that exist at the end
 /// of the given scope.
-pub(crate) fn all_end_of_scope_members<'db>(
+pub fn all_end_of_scope_members<'db>(
     db: &'db dyn Db,
     scope_id: ScopeId<'db>,
 ) -> impl Iterator<Item = MemberWithDefinition<'db>> + 'db {
@@ -180,6 +180,14 @@ const SYNTHETIC_DATACLASS_ATTRIBUTES: &[&str] = &[
     "__dataclass_params__",
 ];
 
+/// Whether member enumeration includes attributes defined by the canonical `object` class.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ObjectMembers {
+    #[default]
+    Include,
+    Exclude,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MemberAccess {
     Class,
@@ -193,6 +201,7 @@ struct MemberCollector<'a, 'db> {
     env: &'a ProgramEnvironment<'db>,
     receiver: Type<'db>,
     members: &'a mut FxHashSet<Member<'db>>,
+    object_members: ObjectMembers,
 }
 
 impl<'db> MemberCollector<'_, 'db> {
@@ -204,6 +213,7 @@ impl<'db> MemberCollector<'_, 'db> {
             env: self.env,
             receiver,
             members: self.members,
+            object_members: self.object_members,
         }
         .collect();
     }
@@ -238,7 +248,7 @@ impl<'db> MemberCollector<'_, 'db> {
                     union
                         .elements(db)
                         .iter()
-                        .map(|ty| all_members(db, env, *ty))
+                        .map(|ty| all_members_with_object_policy(db, env, *ty, self.object_members))
                         .reduce(|acc, members| acc.intersection(&members).cloned().collect())
                         .unwrap_or_default(),
                 );
@@ -248,7 +258,7 @@ impl<'db> MemberCollector<'_, 'db> {
                 intersection
                     .positive(db)
                     .iter()
-                    .map(|ty| all_members(db, env, *ty))
+                    .map(|ty| all_members_with_object_policy(db, env, *ty, self.object_members))
                     .reduce(|acc, members| acc.union(&members).cloned().collect())
                     .unwrap_or_default(),
             ),
@@ -259,11 +269,12 @@ impl<'db> MemberCollector<'_, 'db> {
 
             Type::NominalInstance(instance) => {
                 let class = instance.class(db, env).class_literal(db);
-                // For dynamic classes, we can't enumerate instance members (requires body scope),
-                // but we can still add synthetic members for dataclass-like classes.
-                if let Some(static_class) = class.as_static() {
-                    self.extend_with_instance_members(static_class);
+                if let Some(provided) = instance.provided_instance() {
+                    for field in provided.fields(db) {
+                        self.insert_if_defined(field.name.clone(), false);
+                    }
                 }
+                self.extend_with_mro_members(class, MemberAccess::Instance);
                 self.extend_with_synthetic_members(class);
             }
 
@@ -344,7 +355,7 @@ impl<'db> MemberCollector<'_, 'db> {
                             constraints
                                 .elements(db)
                                 .iter()
-                                .map(|ty| all_members(db, env, *ty))
+                                .map(|ty| all_members_with_object_policy(db, env, *ty, self.object_members))
                                 .reduce(|acc, members| {
                                     acc.intersection(&members).cloned().collect()
                                 })
@@ -505,8 +516,31 @@ impl<'db> MemberCollector<'_, 'db> {
         for parent in class_literal
             .iter_mro(db)
             .filter_map(ClassBase::into_class)
-            .filter_map(|class| class.static_class_literal(db))
         {
+            let parent = match parent.class_literal(db) {
+                ClassLiteral::Static(parent) => parent,
+                ClassLiteral::Dynamic(parent) => {
+                    for (name, _) in parent.members(db) {
+                        self.insert_if_defined(name.clone(), false);
+                    }
+                    if matches!(access, MemberAccess::Instance) {
+                        if let Some(fields) = parent.instance_fields(db) {
+                            for field in &fields.fields {
+                                self.insert_if_defined(field.name.clone(), false);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                ClassLiteral::DynamicNamedTuple(_)
+                | ClassLiteral::DynamicTypedDict(_)
+                | ClassLiteral::DynamicEnum(_) => continue,
+            };
+            if self.object_members == ObjectMembers::Exclude
+                && parent.is_known(db, KnownClass::Object)
+            {
+                continue;
+            }
             self.extend_with_slot_members(parent);
 
             if matches!(access, MemberAccess::Instance) {
@@ -855,12 +889,22 @@ pub(crate) fn all_members<'db>(
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
 ) -> FxHashSet<Member<'db>> {
+    all_members_with_object_policy(db, env, ty, ObjectMembers::Include)
+}
+
+pub(crate) fn all_members_with_object_policy<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+    object_members: ObjectMembers,
+) -> FxHashSet<Member<'db>> {
     let mut members = FxHashSet::default();
     MemberCollector {
         db,
         env,
         receiver: ty,
         members: &mut members,
+        object_members,
     }
     .collect();
     members

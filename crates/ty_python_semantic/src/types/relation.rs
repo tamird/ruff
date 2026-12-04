@@ -5,6 +5,7 @@ use std::hash::BuildHasher;
 
 use itertools::Itertools;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::place::{DefinedPlace, Place};
 use crate::types::callable::CallableTypeKind;
@@ -16,6 +17,7 @@ use crate::types::constraints::{
 use crate::types::cyclic::{HasIdentity, PairVisitor, TypeIdentity};
 use crate::types::enums::is_single_member_enum;
 use crate::types::function::FunctionDecorators;
+use crate::types::iteration::str_has_character_sequence_base;
 use crate::types::relation_error::ErrorRelation;
 use crate::types::set_theoretic::RecursivelyDefined;
 use crate::types::signatures::SignatureRelationVisitor;
@@ -24,10 +26,11 @@ use crate::types::typed_dict::TypedDictType;
 use crate::types::typevar::{BoundTypeVarInstance, TypeVarDomain};
 use crate::types::visitor::any_over_type_expanding_aliases;
 use crate::types::{
-    ApplyTypeMappingVisitor, CallableType, ClassBase, ClassLiteral, ClassType, CycleDetector,
-    IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueTypeKind,
-    MaterializationKind, MemberLookupPolicy, PropertyInstanceType, ProtocolInstanceType,
-    SubclassOfInner, SubclassOfType, TypeVarBoundOrConstraints, UnionType, UpcastPolicy,
+    ApplyTypeMappingVisitor, BoundTypeVarInstance, CallableType, ClassBase, ClassLiteral,
+    ClassType, CycleDetector, IntersectionType, KnownBoundMethodType, KnownClass,
+    KnownInstanceType, LiteralValueTypeKind, MaterializationKind, MemberLookupPolicy,
+    PropertyInstanceType, ProtocolInstanceType, SubclassOfInner, SubclassOfType,
+    TypeVarBoundOrConstraints, UnionType, UpcastPolicy,
 };
 use crate::{
     Db, Program,
@@ -221,6 +224,10 @@ pub(crate) enum TypeVarEvaluation {
     /// Collect constraints on the variables in scope.
     Lazy,
 
+    /// Infer static, unbounded source-signature variables for strict callable comparisons.
+    /// Unsupported nested signatures and constraint operands decline the relation.
+    LazyStatic,
+
     /// Collect a bound method's parameter and return constraints. Before projection
     /// removes `T`, check `L ≤ T` against `T`'s declared bound or, for a concrete
     /// `L`, its declared choices.
@@ -250,7 +257,7 @@ impl TypeVarEvaluation {
     pub(super) const fn is_lazy(self) -> bool {
         matches!(
             self,
-            Self::Lazy | Self::LazyWithEagerBounds | Self::LazyForSolver
+            Self::Lazy | Self::LazyStatic | Self::LazyWithEagerBounds | Self::LazyForSolver
         )
     }
 }
@@ -484,8 +491,10 @@ impl<'db> Type<'db> {
 
     /// Return true if this type is a subtype of type `target`.
     ///
-    /// See [`TypeRelation::Subtyping`] for more details.
-    pub(crate) fn is_subtype_of(
+    /// For gradual types, this requires every materialization of this type to be a subtype
+    /// of every materialization of `target`. Unlike [`Self::is_assignable_to`], it cannot
+    /// establish compatibility merely because some choice of an unknown type would work.
+    pub fn is_subtype_of(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -656,15 +665,8 @@ impl<'db> Type<'db> {
         env: &ProgramEnvironment<'db>,
         target: Type<'db>,
     ) -> bool {
-        let constraints = ConstraintSetBuilder::new();
-        self.when_constraint_set_assignable_to(
-            db,
-            env,
-            target,
-            constraints.unlimited(),
-            TypeVarSet::All,
-        )
-        .is_always_satisfied_in_isolation(db, env)
+        self.when_constraint_set_assignable_to_owned(db, env, target)
+            .query(|_constraints, when| when.is_always_satisfied(db, env, TypeVarSet::None))
     }
 
     /// Return true if this type is a subtype of `target` for every specialization of the type
@@ -803,10 +805,14 @@ impl<'db> Type<'db> {
             (Type::TypeVar(_), _) | (_, Type::TypeVar(_)) => false,
             (Type::Never | Type::Dynamic(_), _) | (_, Type::Dynamic(_)) => true,
             (_, Type::NominalInstance(instance)) if instance.is_object() => true,
-            (Type::LiteralValue(literal), Type::NominalInstance(instance)) => literal
-                .kind()
-                .known_class()
-                .is_some_and(|class| instance.has_known_class(db, class)),
+            (Type::LiteralValue(literal), Type::NominalInstance(instance)) => {
+                // Provided instances need the full relation check for their storage fields.
+                instance.provided_instance().is_none()
+                    && literal
+                        .kind()
+                        .known_class()
+                        .is_some_and(|class| instance.has_known_class(db, class))
+            }
             (_, Type::Union(union)) => {
                 self.materialized_divergent_fallback().is_none() && union.contains_member(db, self)
             }
@@ -1070,11 +1076,13 @@ impl<'db> Type<'db> {
         }
     }
 
-    /// Return `true` if `self` is redundant with `other` under the pure redundancy relation.
+    /// Whether adding `self` preserves both materialization bounds of `other`.
     ///
-    /// Unlike [`Self::is_redundant_with`], this does not apply shortcuts intended for simplifying
-    /// unions.
-    pub(crate) fn is_pure_redundant_with(
+    /// For fully static types this is subtyping. For gradual types, the upper and lower
+    /// materializations of `self | other` must correspond to those of `other`. This uses
+    /// the pure relation without union-simplification shortcuts. Reflexivity includes
+    /// unresolved types, so the result does not establish that either type is complete.
+    pub fn is_pure_redundant_with(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -1142,6 +1150,7 @@ impl<'db> Type<'db> {
             context_tree: None,
             perform_expensive_checks: true,
             visitors: &visitors,
+            protocol_comparison: None,
             materialization_visitor: &materialization_visitor,
         };
         checker.check_type_pair(db, self, target)
@@ -1159,7 +1168,7 @@ impl<'db> Type<'db> {
     /// > &mdash; [Summary of type relations]
     ///
     /// [equivalent to]: https://typing.python.org/en/latest/spec/glossary.html#term-equivalent
-    pub(crate) fn is_equivalent_to(
+    pub fn is_equivalent_to(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -1330,7 +1339,7 @@ impl<'db> Type<'db> {
     ///
     /// This function aims to have no false positives, but might return wrong
     /// `false` answers in some cases.
-    pub(crate) fn is_disjoint_from(
+    pub fn is_disjoint_from(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -1506,6 +1515,7 @@ pub(super) struct TypeRelationChecker<'a, 'c, 'db> {
     context_tree: Option<ErrorContextTree<'db>>,
     perform_expensive_checks: bool,
     pub(super) visitors: &'a RelationVisitors<'a, 'c, 'db>,
+    pub(super) protocol_comparison: Option<(Type<'db>, Type<'db>)>,
     pub(super) materialization_visitor: &'a ApplyTypeMappingVisitor<'a, 'db>,
 }
 
@@ -1527,6 +1537,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             context_tree: None,
             perform_expensive_checks: true,
             visitors,
+            protocol_comparison: None,
             materialization_visitor,
         }
     }
@@ -1801,6 +1812,59 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         source: Type<'db>,
         union: UnionType<'db>,
     ) -> ConstraintSet<'db, 'c> {
+        self.check_target_union_with(
+            db,
+            source,
+            union,
+            union
+                .elements(db)
+                .iter()
+                .map(|element| self.check_type_pair(db, source, *element)),
+        )
+    }
+
+    pub(super) fn check_bounded_typevar_protocol_target(
+        &self,
+        db: &'db dyn Db,
+        candidate: BoundTypeVarInstance<'db>,
+        target: Type<'db>,
+    ) -> Option<ConstraintSet<'db, 'c>> {
+        let source = Type::TypeVar(candidate);
+        match target {
+            Type::ProtocolInstance(protocol) => {
+                Some(self.check_type_satisfies_protocol(db, source, source, protocol))
+            }
+            Type::Union(union) => {
+                let protocols = union
+                    .elements(db)
+                    .iter()
+                    .map(|element| element.as_protocol_instance())
+                    .collect::<Option<SmallVec<[_; 2]>>>()?;
+                Some(
+                    self.check_target_union_with(
+                        db,
+                        source,
+                        union,
+                        protocols.into_iter().map(|protocol| {
+                            self.check_type_satisfies_protocol(db, source, source, protocol)
+                        }),
+                    ),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// Each lazy check corresponds to one target member, in order, so its error context can be
+    /// captured immediately after the relation is evaluated.
+    fn check_target_union_with(
+        &self,
+        db: &'db dyn Db,
+        source: Type<'db>,
+        union: UnionType<'db>,
+        member_checks: impl ExactSizeIterator<Item = ConstraintSet<'db, 'c>>,
+    ) -> ConstraintSet<'db, 'c> {
+        debug_assert_eq!(member_checks.len(), union.elements(db).len());
         let target = Type::Union(union);
         if self.relation.is_assignability()
             && self.typevar_evaluation.is_lazy()
@@ -1963,38 +2027,11 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             }
         };
 
-        // Reuse the union result only if every arm we visit already has a completed
-        // TypedDict comparison. Repeating the traversal would then combine the same
-        // constraints in the same order. On the first miss, fall back to ordinary
-        // checking for the rest of the union, since a recursive arm can be provisional.
         let context_tree = self.report_context();
-        let mut cache_source = source.as_typed_dict().filter(|_| context_tree.is_none());
 
         let mut elements_context = vec![];
-        let result = elements
-            .iter()
-            .when_any(db, self.constraints, |&element| {
-                // Union membership already handled reflexivity. With context collection
-                // disabled, the pair guard accepts every completed TypedDict result.
-                if cache_source.is_some()
-                    && element.is_typed_dict()
-                    && let Some(result) = self.visitors.pairs.completed(&(
-                        source,
-                        element,
-                        self.relation,
-                        self.typevar_evaluation,
-                        self.inferable,
-                    ))
-                {
-                    // Save the slot for a union that needs more than one pair lookup.
-                    if result.is_trivially_always_satisfied() && element == elements[0] {
-                        cache_source = None;
-                    }
-                    return result;
-                }
-                cache_source = None;
-
-                let result = self.check_type_pair(db, source, element);
+        let result = member_checks
+            .when_any(db, self.constraints, |result| {
                 if let Some(context_tree) = context_tree {
                     let context = context_tree.take();
                     if !context.is_empty() {
@@ -2041,19 +2078,12 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 self.without_context_collection(|| self.check_type_pair(db, source, materialized))
             });
 
-        if let Some(source) = cache_source {
-            self.visitors.typed_dict_unions.borrow_mut().insert(
-                (source, self.relation, self.typevar_evaluation),
-                (union, self.inferable, result),
-            );
-        }
-
         if context_tree.is_some()
             && !elements_context.is_empty()
             && result.is_never_satisfied(db, self.env, self.inferable)
         {
-            let elements_without_context = elements.len() - elements_context.len();
-            if elements_without_context > 0 && elements_without_context < elements.len() {
+            let elements_without_context = union.elements(db).len() - elements_context.len();
+            if elements_without_context > 0 && elements_without_context < union.elements(db).len() {
                 elements_context.push(ErrorContextTree::from_context(
                     ErrorContext::NotAssignableToNOtherUnionElements {
                         n: elements_without_context,
@@ -2206,9 +2236,12 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         // as the implicit positive element (e.g., `~str` is semantically `object & ~str`).
         let mut elements_context = vec![];
         let context_tree = self.context_tree.as_ref().filter(|tree| tree.is_enabled());
+        let redundant_function =
+            intersection.redundant_function_type_for_callable(db, self.env, target);
 
         let result = intersection
             .positive_elements_or_object(db)
+            .filter(|element| Some(*element) != redundant_function)
             .when_any(db, self.constraints, |element| {
                 let result = self.check_type_pair(db, element, target);
                 if let Some(context_tree) = context_tree {
@@ -2572,9 +2605,24 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
 
         let env = self.env;
 
-        // With lazy evaluation, collect a bound on an inferable variable. A caller-fixed
-        // variable on the other side becomes part of that bound.
+        // With lazy evaluation, comparisons with a type variable are translated directly into a
+        // constraint set.
         if self.typevar_evaluation.is_lazy() {
+            if self.typevar_evaluation == TypeVarEvaluation::LazyStatic
+                && (source.is_type_var() || target.is_type_var())
+                && [source, target].into_iter().any(|ty| {
+                    if !ty.is_fully_static(db, env) {
+                        return true;
+                    }
+                    if let Type::TypeVar(variable) = ty {
+                        return variable.domain(db) != TypeVarDomain::Type
+                            || variable.typevar(db).bound_or_constraints(db, env).is_some();
+                    }
+                    false
+                })
+            {
+                return self.never();
+            }
             // A typevar satisfies a relation when...it satisfies the relation. Yes that's a
             // tautology! We're moving the caller's subtyping/assignability requirement into a
             // constraint set. If the typevar has an upper bound or constraints, then the relation
@@ -2798,12 +2846,6 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                     self.check_type_pair(db, source_argument, target_typeform.type_argument(db))
                 }),
 
-            (Type::GenericAlias(_), Type::NominalInstance(target_instance))
-                if target_instance.has_known_class(db, KnownClass::GenericAlias) =>
-            {
-                self.always()
-            }
-
             (Type::EnumComplement(complement), Type::LiteralValue(_) | Type::Union(_)) => {
                 self.check_type_pair(db, complement.remaining_literal_union(db, env), target)
             }
@@ -2934,46 +2976,6 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 Type::KnownInstance(KnownInstanceType::Sentinel(source_sentinel)),
                 Type::KnownInstance(KnownInstanceType::Sentinel(target_sentinel)),
             ) => self.when(source_sentinel.is_same_sentinel(db, target_sentinel)),
-
-            // A nominal descriptor annotation specifies the wrapped callable through `__func__`.
-            // Comparing that contract directly preserves overloads and avoids replacing the
-            // wrapped callable's parameter and return types with the default specialization.
-            (
-                Type::KnownInstance(KnownInstanceType::MethodWrapper(wrapper)),
-                Type::NominalInstance(target_instance),
-            ) if target_instance
-                .class(db, env)
-                .is_known(db, wrapper.class(db)) =>
-            {
-                self.with_recursion_guard(db, source, target, || {
-                    let Some(target_function) = target
-                        .member_lookup_with_policy(
-                            db,
-                            env,
-                            "__func__",
-                            MemberLookupPolicy::NO_INSTANCE_FALLBACK,
-                        )
-                        .place
-                        .ignore_possibly_undefined()
-                    else {
-                        return self.never();
-                    };
-                    self.check_type_pair(db, wrapper.wrapped(db), target_function)
-                })
-            }
-
-            // When checking `FunctoolsPartial <: functools.partial[T]`, we need to specialize
-            // the nominal instance with the partial's return type so the check is precise.
-            (
-                Type::KnownInstance(KnownInstanceType::FunctoolsPartial(partial)),
-                Type::NominalInstance(target_instance),
-            ) if target_instance
-                .class(db, env)
-                .is_known(db, KnownClass::FunctoolsPartial) =>
-            {
-                let specialized = partial.partial(db).into_functools_partial_instance(db, env);
-                self.check_type_pair(db, specialized, target)
-            }
 
             // Dynamic is only a subtype of `object` and only a supertype of `Never`; both were
             // handled above. It's always assignable, though.
@@ -3144,6 +3146,21 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 )
             }
 
+            // Check the whole receiver before splitting an intersection: one constituent may
+            // supply immutable storage while another narrows its value. Leave type variables to
+            // their bound and constraint handling below.
+            (_, Type::NominalInstance(target_instance))
+                if let Some(provided) = target_instance.provided_instance()
+                    && !matches!(source, Type::TypeVar(_)) =>
+            {
+                self.with_recursion_guard(db, source, target, || {
+                    self.check_type_pair(db, source, provided.base_instance(db))
+                        .and(db, self.constraints, || {
+                            self.check_provided_instance_fields(db, source, target, provided)
+                        })
+                })
+            }
+
             (Type::Intersection(intersection), _) => {
                 self.check_source_intersection(db, intersection, target)
             }
@@ -3168,6 +3185,31 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                     self.with_recursion_guard(db, source, target, || {
                         self.check_callables_vs_callable(db, &callables, target_callable)
                     })
+                } else if self.relation.is_assignability()
+                    && matches!(
+                        bound_or_constraints,
+                        TypeVarBoundOrConstraints::UpperBound(_)
+                    )
+                    && let Type::ProtocolInstance(protocol) = target
+                    && target.references_typevar_through_aliases(
+                        db,
+                        env,
+                        bound_typevar.typevar(db).identity(db),
+                    )
+                {
+                    // The bound can satisfy the protocol on its own. If it cannot, matching the
+                    // original receiver may still bind `Self` to this type variable. Suppress
+                    // the failed bound's error context when trying that second proof.
+                    let through_bound = self.without_context_collection(|| {
+                        self.check_source_typevar_bounds(db, bound_or_constraints, target)
+                    });
+                    if through_bound.is_never_satisfied(db, env, self.inferable) {
+                        self.with_recursion_guard(db, source, target, || {
+                            self.check_type_satisfies_protocol(db, source, source, protocol)
+                        })
+                    } else {
+                        through_bound
+                    }
                 } else {
                     self.check_source_typevar_bounds(db, source, bound_or_constraints, target)
                 }
@@ -3191,6 +3233,52 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 // All inferable cases should have been handled above
                 assert!(!bound_typevar.is_inferable(db, inferable));
                 self.never()
+            }
+
+            (Type::GenericAlias(_), Type::NominalInstance(target_instance))
+                if target_instance.has_known_class(db, KnownClass::GenericAlias) =>
+            {
+                self.always()
+            }
+
+            // A nominal descriptor annotation specifies the wrapped callable through `__func__`.
+            // Comparing that contract directly preserves overloads and avoids replacing the
+            // wrapped callable's parameter and return types with the default specialization.
+            (
+                Type::KnownInstance(KnownInstanceType::MethodWrapper(wrapper)),
+                Type::NominalInstance(target_instance),
+            ) if target_instance
+                .class(db, env)
+                .is_known(db, wrapper.class(db)) =>
+            {
+                self.with_recursion_guard(db, source, target, || {
+                    let Some(target_function) = target
+                        .member_lookup_with_policy(
+                            db,
+                            env,
+                            "__func__",
+                            MemberLookupPolicy::NO_INSTANCE_FALLBACK,
+                        )
+                        .place
+                        .ignore_possibly_undefined()
+                    else {
+                        return self.never();
+                    };
+                    self.check_type_pair(db, wrapper.wrapped(db), target_function)
+                })
+            }
+
+            // When checking `FunctoolsPartial <: functools.partial[T]`, we need to specialize
+            // the nominal instance with the partial's return type so the check is precise.
+            (
+                Type::KnownInstance(KnownInstanceType::FunctoolsPartial(partial)),
+                Type::NominalInstance(target_instance),
+            ) if target_instance
+                .class(db, env)
+                .is_known(db, KnownClass::FunctoolsPartial) =>
+            {
+                let specialized = partial.partial(db).into_functools_partial_instance(db, env);
+                self.check_type_pair(db, specialized, target)
             }
 
             // Check a `NewType` against a protocol using the `NewType` itself as the receiver of its
@@ -3451,6 +3539,9 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             (Type::LiteralValue(literal), Type::NominalInstance(instance))
                 if let Some(value) = literal.as_string() =>
             {
+                if !str_has_character_sequence_base(db, env) {
+                    return self.check_type_pair(db, literal.fallback_instance(db, env), target);
+                }
                 self.check_sequence_literal(db, instance.class(db, env), KnownClass::Str, || {
                     let chars: FxHashSet<char> = value.value(db).chars().collect();
 
@@ -3876,6 +3967,7 @@ impl<'c, 'db> EquivalenceChecker<'_, 'c, 'db> {
             context_tree: None,
             perform_expensive_checks: self.perform_expensive_checks,
             visitors: self.visitors,
+            protocol_comparison: None,
             materialization_visitor,
         }
     }
@@ -3957,6 +4049,7 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
             context_tree: None,
             perform_expensive_checks: self.perform_expensive_checks,
             visitors: self.visitors,
+            protocol_comparison: None,
             materialization_visitor: self.materialization_visitor,
         }
     }
