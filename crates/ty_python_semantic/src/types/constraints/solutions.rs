@@ -2890,13 +2890,13 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 env,
                 storage,
                 bound_typevar,
-                inferable,
                 bound_variables,
                 self.limits.construction,
             ))?
             else {
                 return ControlFlow::Continue(None);
             };
+            solution.inferable = inferable;
             let argument = match self
                 .declared_constraint_solutions
                 .get(&bound_typevar.identity(db))
