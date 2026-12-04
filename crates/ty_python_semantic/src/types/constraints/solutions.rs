@@ -26,7 +26,9 @@ use crate::types::constraints::{
     SolutionLimits, SolutionValidity, SolutionViolation, SolutionViolationKind, SourceOrderId,
     TypeVarId, TypeVarSolution, continue_if_ok,
 };
-use crate::types::typevar::{TypeVarBoundOrConstraints, TypeVarConstraints, TypeVarDomain, TypeVarSet};
+use crate::types::typevar::{
+    TypeVarBoundOrConstraints, TypeVarConstraints, TypeVarDomain, TypeVarSet,
+};
 use crate::types::visitor::any_over_type_expanding_aliases;
 use crate::types::{BoundTypeVarIdentity, BoundTypeVarInstance, Type, UnionType, any_over_type};
 use crate::{Db, FxIndexMap, FxIndexSet, ProgramEnvironment};

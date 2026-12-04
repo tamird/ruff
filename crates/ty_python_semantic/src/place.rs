@@ -1,7 +1,7 @@
 pub(crate) mod definitions;
 
-use crate::{Program, ProgramEnvironment};
 use crate::provided::{BuiltinUsage, ProvidedBindingValue};
+use crate::{Program, ProgramEnvironment};
 use itertools::Either;
 use ruff_index::IndexSlice;
 use ruff_python_ast::PythonVersion;

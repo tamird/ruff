@@ -506,7 +506,11 @@ impl PlaceTableBuilder {
 
     fn attach_pending_members(&mut self, added: (ScopedSymbolId, bool)) -> (ScopedSymbolId, bool) {
         let (id, is_new) = added;
-        if is_new && let Some(members) = self.pending_symbol_members.remove(self.symbols.symbol(id).name()) {
+        if is_new
+            && let Some(members) = self
+                .pending_symbol_members
+                .remove(self.symbols.symbol(id).name())
+        {
             self.associated_members.insert(id.into(), members);
         }
         added

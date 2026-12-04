@@ -2831,7 +2831,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     return Type::unknown();
                 };
 
-                let argument_type = self.infer_maybe_standalone_expression(argument, TypeContext::default());
+                let argument_type =
+                    self.infer_maybe_standalone_expression(argument, TypeContext::default());
                 let Some(callable_type) = argument_type
                     .try_upcast_to_callable_with_recursive_fallback(
                         db,

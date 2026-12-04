@@ -103,7 +103,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             }
         } else if let Some(Type::Union(union)) = typed_dict_context
             && arguments.args.is_empty()
-            && let Some(ty) = self.infer_dict_call_in_typed_dict_union(func, arguments, union, call_expression_tcx)
+            && let Some(ty) = self.infer_dict_call_in_typed_dict_union(
+                func,
+                arguments,
+                union,
+                call_expression_tcx,
+            )
         {
             return Some(ty);
         }

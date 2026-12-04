@@ -592,8 +592,7 @@ impl<'db> GenericContext<'db> {
         db: &'db dyn Db,
         bound_typevar: BoundTypeVarIdentity<'db>,
     ) -> bool {
-        self.contains_exact(db, bound_typevar)
-            || self.contains_exact(db, bound_typevar.binder())
+        self.contains_exact(db, bound_typevar) || self.contains_exact(db, bound_typevar.binder())
     }
 
     /// Checks the complete identity, keeping `ParamSpec` components distinct from their base.
@@ -3788,8 +3787,10 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                 } else {
                     for (identity, variable) in self.generic_context.variables_inner(db) {
                         if let Some(ty) = merged_types.get_mut(identity) {
-                            *ty = self
-                                .remove_inferable_typevar_artifacts_from_solution(variable.variable, *ty);
+                            *ty = self.remove_inferable_typevar_artifacts_from_solution(
+                                variable.variable,
+                                *ty,
+                            );
                         }
                     }
                 }
@@ -5216,7 +5217,12 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                     }))
                 && let Some(Some(when)) = self.build_constraints(|builder, build| {
                     formal
-                        .when_constraint_set_satisfied_by_typevar(db, builder.env, actual_typevar, build)
+                        .when_constraint_set_satisfied_by_typevar(
+                            db,
+                            builder.env,
+                            actual_typevar,
+                            build,
+                        )
                         .map(ConstraintSet::check_budget)
                         .transpose()
                 }) =>
@@ -6724,7 +6730,7 @@ mod tests {
                         &env,
                         constraints.unlimited(),
                         ConstraintProvenance::INFERRED,
-                    TypeVarSet::All,
+                        TypeVarSet::All,
                         if whole_paramspec {
                             paramspec
                         } else {
@@ -6734,8 +6740,9 @@ mod tests {
                     )
                 })
             };
-            let relation = arm(int, first, first_shape)
-                .or(db, constraints.unlimited(), || arm(string, second, second_shape));
+            let relation = arm(int, first, first_shape).or(db, constraints.unlimited(), || {
+                arm(string, second, second_shape)
+            });
             let mut builder = SpecializationBuilder::new(db, &env, &constraints, context);
             builder.record_constraint_set(relation);
             let inference = builder

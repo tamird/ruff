@@ -248,8 +248,15 @@ impl<'db> ExpectedReturnType<'db> {
         }
         let builder = ConstraintSetBuilder::new();
         constraints.elements(db).iter().all(|&constraint| {
-            ty.has_relation_to(db, env, constraint, builder.unlimited(), TypeVarSet::None, relation)
-                .is_always_satisfied(db, env, TypeVarSet::None)
+            ty.has_relation_to(
+                db,
+                env,
+                constraint,
+                builder.unlimited(),
+                TypeVarSet::None,
+                relation,
+            )
+            .is_always_satisfied(db, env, TypeVarSet::None)
                 || is_unreachable(Type::TypeVar(variable), constraint)
         })
     }
@@ -270,8 +277,16 @@ impl<'db> ExpectedReturnType<'db> {
     ) -> bool {
         let builder = ConstraintSetBuilder::new();
 
-        let check =
-            |target| ty.has_relation_to(db, env, target, builder.unlimited(), TypeVarSet::None, relation);
+        let check = |target| {
+            ty.has_relation_to(
+                db,
+                env,
+                target,
+                builder.unlimited(),
+                TypeVarSet::None,
+                relation,
+            )
+        };
 
         check(self.public)
             .or(db, builder.unlimited(), || check(self.lexical))
@@ -1738,12 +1753,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 ParamSpecAttrKind::Kwargs,
             );
             let ty = if matches!(annotated_type, Type::TypeVar(typevar) if typevar.is_paramspec(db))
-                || unpacked_typed_dict_from_kwargs_annotation(
-                    db,
-                    annotated_type,
-                    flags,
-                )
-                .is_some()
+                || unpacked_typed_dict_from_kwargs_annotation(db, annotated_type, flags).is_some()
             {
                 annotated_type
             } else {

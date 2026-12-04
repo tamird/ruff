@@ -28,9 +28,9 @@ use crate::types::call::{Argument, CallArguments};
 use crate::types::callable::CallableTypeKind;
 use crate::types::constraints::resolution::{SolutionType, resolve_solution};
 use crate::types::constraints::{
-    CandidateSolutions, ConstraintSet, ConstraintSetBuilder, Construction,
-    ConstructionBudget, IteratorConstraintsExtension, OwnedConstraintSet, Solution, SolutionPaths,
-    SolutionValidity, Solutions,
+    CandidateSolutions, ConstraintSet, ConstraintSetBuilder, Construction, ConstructionBudget,
+    IteratorConstraintsExtension, OwnedConstraintSet, Solution, SolutionPaths, SolutionValidity,
+    Solutions,
 };
 use crate::types::cyclic::ActiveRecursionDetector;
 use crate::types::generics::{

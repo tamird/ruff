@@ -2081,7 +2081,12 @@ impl<'db> ConstraintSetStorage<'db> {
                         }
                         Some(TypeVarBoundOrConstraints::Constraints(bounds)) => {
                             for &bound in bounds.elements(db) {
-                                self.intern_mentioned_typevars_in_type(db, env, bound, &mut support);
+                                self.intern_mentioned_typevars_in_type(
+                                    db,
+                                    env,
+                                    bound,
+                                    &mut support,
+                                );
                             }
                         }
                         None => {}
@@ -5321,15 +5326,16 @@ impl<'db> CandidateResidual<'db> {
                         // Joint inference holds caller variables fixed. Only discard the
                         // path if its bounds are impossible even when those variables vary.
                         let diagram = continue_if_ok(fixed_relation.diagram())?;
-                        let impossible = continue_if_ok(diagram.node.is_unsatisfiable_with_limits(
-                            db,
-                            env,
-                            &mut diagram.builder.storage.borrow_mut(),
-                            TypeVarSet::All,
-                            diagram.source_order,
-                            Polarity::Positive,
-                            limits,
-                        ))?;
+                        let impossible =
+                            continue_if_ok(diagram.node.is_unsatisfiable_with_limits(
+                                db,
+                                env,
+                                &mut diagram.builder.storage.borrow_mut(),
+                                TypeVarSet::All,
+                                diagram.source_order,
+                                Polarity::Positive,
+                                limits,
+                            ))?;
                         if impossible {
                             return ControlFlow::Continue(None);
                         }

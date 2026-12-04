@@ -842,7 +842,8 @@ impl<'db> SemanticIndex<'db> {
         if !matches!(statement, ast::Stmt::Expr(_)) {
             return None;
         }
-        self.ast_ids.definitions(ast::AnyNodeRef::from(statement).into())
+        self.ast_ids
+            .definitions(ast::AnyNodeRef::from(statement).into())
     }
 
     /// Returns the definitions for a node, creating its function's parameter definitions

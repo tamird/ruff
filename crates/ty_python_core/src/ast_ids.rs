@@ -341,21 +341,24 @@ impl<'db> AstIds<'db> {
     }
 
     pub(super) fn uses(&self) -> impl Iterator<Item = (ast::NodeIndex, ScopedUseId)> + '_ {
-        (0_u32..).step_by(NODES_PER_PAGE).zip(&*self.pages).flat_map(move |(first_node, page)| {
-            let mut remaining = page.use_mask;
-            let mut use_index = page.first_use as usize;
-            std::iter::from_fn(move || {
-                if remaining == 0 {
-                    return None;
-                }
-                let offset = remaining.trailing_zeros();
-                remaining &= remaining - 1;
-                let node = ast::NodeIndex::from(first_node + offset);
-                let use_id = self.use_ids.get(use_index);
-                use_index += 1;
-                Some((node, use_id))
+        (0_u32..)
+            .step_by(NODES_PER_PAGE)
+            .zip(&*self.pages)
+            .flat_map(move |(first_node, page)| {
+                let mut remaining = page.use_mask;
+                let mut use_index = page.first_use as usize;
+                std::iter::from_fn(move || {
+                    if remaining == 0 {
+                        return None;
+                    }
+                    let offset = remaining.trailing_zeros();
+                    remaining &= remaining - 1;
+                    let node = ast::NodeIndex::from(first_node + offset);
+                    let use_id = self.use_ids.get(use_index);
+                    use_index += 1;
+                    Some((node, use_id))
+                })
             })
-        })
     }
 }
 

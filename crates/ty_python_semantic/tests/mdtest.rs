@@ -4,7 +4,10 @@ use camino::{Utf8Path, Utf8PathBuf};
 const MDTEST_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/mdtest");
 const LINT_DOC_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/lint_docs");
 
-const RUFF_MDTEST_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ruff_linter/resources/mdtest");
+const RUFF_MDTEST_ROOT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../ruff_linter/resources/mdtest"
+);
 
 thread_local! {
     // Restrict each fixture's Rayon work to one thread so concurrent tests do not compete for the

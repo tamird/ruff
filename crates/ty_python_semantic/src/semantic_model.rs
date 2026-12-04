@@ -276,7 +276,9 @@ impl<'db> SemanticModel<'db> {
             Err(crate::types::dictionary::DictionaryFallback::Unavailable) => {
                 let cache = ReachabilityEvaluationCache::new(
                     scope,
-                    index.use_def_map(self.db, file_scope).reachability_constraints(),
+                    index
+                        .use_def_map(self.db, file_scope)
+                        .reachability_constraints(),
                 );
                 let Some(ty) = expression.inferred_type(self) else {
                     return Err(crate::types::dictionary::DictionaryFallback::Unavailable);
@@ -624,14 +626,12 @@ impl<'db> SemanticModel<'db> {
             .ancestor_scopes(file_scope)
             .flat_map(move |(file_scope, _)| {
                 let scope_id = file_scope.to_scope_id(db, program_file);
-                reachable_members(db, scope_id, MemberNames::All).map(
-                    |memberdef| Completion {
-                        name: CompactString::new(memberdef.member.name),
-                        ty: Some(memberdef.member.ty),
-                        builtin: false,
-                        is_type_check_only: memberdef.member.is_type_check_only,
-                    },
-                )
+                reachable_members(db, scope_id, MemberNames::All).map(|memberdef| Completion {
+                    name: CompactString::new(memberdef.member.name),
+                    ty: Some(memberdef.member.ty),
+                    builtin: false,
+                    is_type_check_only: memberdef.member.is_type_check_only,
+                })
             })
     }
 

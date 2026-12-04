@@ -8,8 +8,8 @@ use rustc_hash::FxHashSet;
 use ty_python_core::ProgramFile;
 
 use super::{
-    CandidateSearch, ConstructionBudget, ProjectionError, ProjectionTypeBudget, SolutionBudget, SolutionLimits,
-    SolutionProjection,
+    CandidateSearch, ConstructionBudget, ProjectionError, ProjectionTypeBudget, SolutionBudget,
+    SolutionLimits, SolutionProjection,
 };
 use crate::db::tests::{TestDb, setup_db};
 use crate::place::global_symbol;
@@ -149,21 +149,21 @@ fn specialization_proof_preserves_original_graph() {
         Type::Never,
     );
     assert!(!tautology.diagram().unwrap().node.is_terminal());
-    assert!(
-        tautology.diagram().unwrap()
-            .node
-            .proves_value_from_root(db, &builder.storage.borrow(), true)
-    );
-    assert!(
-        !relation.diagram().unwrap()
-            .node
-            .proves_value_from_root(db, &builder.storage.borrow(), true)
-    );
-    assert!(
-        !relation.diagram().unwrap()
-            .node
-            .proves_value_from_root(db, &builder.storage.borrow(), false)
-    );
+    assert!(tautology.diagram().unwrap().node.proves_value_from_root(
+        db,
+        &builder.storage.borrow(),
+        true
+    ));
+    assert!(!relation.diagram().unwrap().node.proves_value_from_root(
+        db,
+        &builder.storage.borrow(),
+        true
+    ));
+    assert!(!relation.diagram().unwrap().node.proves_value_from_root(
+        db,
+        &builder.storage.borrow(),
+        false
+    ));
     let original_nodes = builder.storage.borrow().nodes.local.len();
     let prove = |solution, remaining_visits| {
         relation.prove_specialization(
@@ -171,7 +171,11 @@ fn specialization_proof_preserves_original_graph() {
             &env,
             &[binding(variable, solution)],
             &mut SolutionLimits::bounded(
-                SolutionBudget { paths: 0, visits: remaining_visits, ..SolutionBudget::default() },
+                SolutionBudget {
+                    paths: 0,
+                    visits: remaining_visits,
+                    ..SolutionBudget::default()
+                },
                 &ConstructionBudget::Unlimited,
             ),
             &mut ProjectionTypeBudget::new(64),
@@ -200,7 +204,11 @@ fn specialization_proof_preserves_original_graph() {
                 list(Type::TypeVar(create_typevar(db, "U")))
             )],
             &mut SolutionLimits::bounded(
-                SolutionBudget { paths: 0, visits: 64, ..SolutionBudget::default() },
+                SolutionBudget {
+                    paths: 0,
+                    visits: 64,
+                    ..SolutionBudget::default()
+                },
                 &ConstructionBudget::Unlimited,
             ),
             &mut ProjectionTypeBudget::new(64),
@@ -1265,9 +1273,13 @@ class E: ...
                 db,
                 &env,
                 &mut SolutionLimits::bounded(
-                SolutionBudget { paths: usize::MAX, visits: usize::MAX, ..SolutionBudget::default() },
-                &ConstructionBudget::Unlimited,
-            ),
+                    SolutionBudget {
+                        paths: usize::MAX,
+                        visits: usize::MAX,
+                        ..SolutionBudget::default()
+                    },
+                    &ConstructionBudget::Unlimited,
+                ),
                 |_, bound| CandidateSolutions::default_solve(db, &env, &builder, bound),
                 Type::object(),
                 &mut ProjectionTypeBudget::new(7),
@@ -1313,8 +1325,9 @@ fn validation_shares_the_projection_visit_budget() {
     let u = create_typevar(db, "U");
     let inferable = TypeVarSet::from_typevars(db, [t, u]);
     let builder = ConstraintSetBuilder::new();
-    let set = exact(db, builder.unlimited(), t, bound)
-        .and(db, builder.unlimited(), || binary_choice(db, builder.unlimited(), u, [int, str]));
+    let set = exact(db, builder.unlimited(), t, bound).and(db, builder.unlimited(), || {
+        binary_choice(db, builder.unlimited(), u, [int, str])
+    });
     let default_budget = SolutionBudget::default();
     let (_, remaining) = set
         .bounded_path_bounds(

@@ -10,8 +10,8 @@ use smallvec::SmallVec;
 use crate::SourceExclusions;
 use crate::ast_node_ref::AstNodeRef;
 use crate::definition::{
-    Definition, DefinitionKind, DictionaryContentsDefinitionKind,
-    DictionaryContentsEffect, DictionaryContentsInferenceOwner, NestedBindingExecution,
+    Definition, DefinitionKind, DictionaryContentsDefinitionKind, DictionaryContentsEffect,
+    DictionaryContentsInferenceOwner, NestedBindingExecution,
 };
 use crate::member::MemberExprBuilder;
 use crate::place::{
@@ -52,7 +52,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             definition,
             PreviousDefinitions::AreKept,
             FutureDefinitions::DontShadowThisOne,
-            ImportedQualifierAction::Preserve, BindingKind::Default,
+            ImportedQualifierAction::Preserve,
+            BindingKind::Default,
         );
     }
 
@@ -198,7 +199,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 } else {
                     FutureDefinitions::ShadowThisOne
                 },
-                ImportedQualifierAction::Preserve, BindingKind::Default,
+                ImportedQualifierAction::Preserve,
+                BindingKind::Default,
             );
         }
     }

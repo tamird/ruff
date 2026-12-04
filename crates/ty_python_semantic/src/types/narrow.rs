@@ -325,7 +325,8 @@ pub(super) fn native_type_test_truthiness<'db>(
         return None;
     }
     let constraints = ConstraintSetBuilder::new();
-    let disjoint = subject.when_disjoint_from(db, &env, target, constraints.unlimited(), TypeVarSet::None);
+    let disjoint =
+        subject.when_disjoint_from(db, &env, target, constraints.unlimited(), TypeVarSet::None);
     if disjoint.is_always_satisfied_bounded(db, &env, TypeVarSet::None) != Some(true) {
         return None;
     }

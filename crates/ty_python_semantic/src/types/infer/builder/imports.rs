@@ -4,8 +4,8 @@ use ty_module_resolver::{
     Module, ModuleName, ModuleNameResolutionError, ModuleResolveMode, resolve_module, search_paths,
 };
 
-use crate::types::MemberLookupPolicy;
 use crate::provided::ProvidedBindingResolution;
+use crate::types::MemberLookupPolicy;
 use crate::{
     TypeQualifiers, add_inferred_python_version_hint_to_diagnostic,
     dependency::{DependencyProjectKind, missing_direct_dependency},
@@ -600,7 +600,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 importing_file: importing_file
                     .filter(|_| self.index.imported_modules().contains(&module_name)),
             };
-            let result = lookup.static_member(db, self.program_environment(), name, MemberLookupPolicy::default());
+            let result = lookup.static_member(
+                db,
+                self.program_environment(),
+                name,
+                MemberLookupPolicy::default(),
+            );
             let error = result.err();
             if let PlaceAndQualifiers {
                 place:

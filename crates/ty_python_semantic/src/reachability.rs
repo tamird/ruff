@@ -221,12 +221,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use ty_python_core::{
     BindingWithConstraints, DeclarationWithConstraint, DeclarationsIterator, EvaluationMode,
-    FileScopeId, NarrowingEvaluator, ScopedDefinitionId, SemanticIndex,
-    Truthiness, UseDefMap,
+    FileScopeId, NarrowingEvaluator, ScopedDefinitionId, SemanticIndex, Truthiness, UseDefMap,
     ast_ids::HasScopedUseId,
     definition::{BindingsOwner, Definition, DefinitionKind, DefinitionState},
     expression::{Expression, ExpressionContext},
-    narrowing_constraints::{InteriorNode as NarrowingNode, NarrowingConstraints, ScopedNarrowingConstraint},
+    narrowing_constraints::{
+        InteriorNode as NarrowingNode, NarrowingConstraints, ScopedNarrowingConstraint,
+    },
     place::ScopedPlaceId,
     place_table,
     predicate::{
@@ -852,7 +853,12 @@ pub(crate) fn evaluate_reachability_in_domain<'db>(
 ) -> Truthiness {
     let use_def = use_def_map(db, scope);
     evaluate_reachability_constraint(
-        db, use_def.reachability_constraints(), use_def.predicates(), id, None, domain,
+        db,
+        use_def.reachability_constraints(),
+        use_def.predicates(),
+        id,
+        None,
+        domain,
     )
 }
 
@@ -2472,9 +2478,15 @@ pub(crate) fn is_range_reachable_in_domain<'db>(
             .all(|constraint| {
                 domain.map_or_else(
                     || is_reachable(db, use_def, constraint),
-                    |domain| evaluate_reachability_in_domain(
-                        db, index.scope_id(scope_id), constraint, Some(domain),
-                    ).may_be_true(),
+                    |domain| {
+                        evaluate_reachability_in_domain(
+                            db,
+                            index.scope_id(scope_id),
+                            constraint,
+                            Some(domain),
+                        )
+                        .may_be_true()
+                    },
                 )
             })
     })
@@ -2837,7 +2849,14 @@ impl<'db> ReachabilityEvaluationCache<'db> {
             return result;
         }
 
-        let result = evaluate_reachability_constraint(db, constraints, predicates, id, Some(self), self.body_domain);
+        let result = evaluate_reachability_constraint(
+            db,
+            constraints,
+            predicates,
+            id,
+            Some(self),
+            self.body_domain,
+        );
         self.entries.borrow_mut().insert(key, result);
         result
     }
@@ -3091,7 +3110,8 @@ class TargetB:
             let constraints = use_def.reachability_constraints();
             let predicates = use_def.predicates();
             let end = use_def.end_of_scope_reachability();
-            let uncached = evaluate_reachability_constraint(db, constraints, predicates, end, None, None);
+            let uncached =
+                evaluate_reachability_constraint(db, constraints, predicates, end, None, None);
             let cached = ReachabilityEvaluationCache::new(scope, constraints).evaluate(
                 db,
                 constraints,

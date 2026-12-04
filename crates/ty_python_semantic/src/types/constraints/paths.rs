@@ -955,18 +955,20 @@ impl PathAssignments {
             return Ok(());
         }
 
-        let inferable = if inferable == TypeVarSet::All || self.sequent_locals.iter().next().is_none()
-        {
-            inferable
-        } else {
-            inferable.merge(
-                db,
-                TypeVarSet::from_typevars(
+        let inferable =
+            if inferable == TypeVarSet::All || self.sequent_locals.iter().next().is_none() {
+                inferable
+            } else {
+                inferable.merge(
                     db,
-                    self.sequent_locals.iter().map(|id| storage.typevar_data(id)),
-                ),
-            )
-        };
+                    TypeVarSet::from_typevars(
+                        db,
+                        self.sequent_locals
+                            .iter()
+                            .map(|id| storage.typevar_data(id)),
+                    ),
+                )
+            };
         let constraint_data = storage.atomic_constraint_data(constraint);
         if let Some(map) = SequentMap::for_constraint(db, env, constraint_data, inferable) {
             let added = self.add_sequents(db, env, storage, map, construction)?;

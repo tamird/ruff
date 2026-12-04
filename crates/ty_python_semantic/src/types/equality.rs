@@ -337,13 +337,9 @@ impl<'db> ContainerElementEqualityEvaluator<'db> {
             return Ok(truthiness);
         }
         let env = &self.evaluator.env;
-        let Some(result) = RichCompareOperator::Eq.try_call(
-            db,
-            env,
-            left,
-            right,
-            MemberLookupPolicy::default(),
-        ) else {
+        let Some(result) =
+            RichCompareOperator::Eq.try_call(db, env, left, right, MemberLookupPolicy::default())
+        else {
             return Ok(truthiness);
         };
         // Identity can turn a false equality result true, but cannot turn a true result false.

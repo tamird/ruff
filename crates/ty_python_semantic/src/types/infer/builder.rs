@@ -123,8 +123,8 @@ use crate::types::infer::builder::named_tuple::NamedTupleKind;
 use crate::types::infer::builder::paramspec_validation::validate_paramspec_components;
 use crate::types::infer::{
     StatementInference, StatementInferenceInner, StatementInferenceInnerExtra, TruthinessAnalyzer,
-    TypeAndRange, TypeContextKind, TypeExpressionFlags,
-    nearest_enclosing_class, nearest_enclosing_function, original_class_type,
+    TypeAndRange, TypeContextKind, TypeExpressionFlags, nearest_enclosing_class,
+    nearest_enclosing_function, original_class_type,
 };
 use crate::types::iteration::{precise_iterable_element_type, refine_dict_snapshot_element_type};
 use crate::types::match_pattern::{ClassPatternPositionalResult, class_pattern_positional_result};
@@ -159,14 +159,13 @@ use crate::types::visitor::{TypeKind, TypeVisitor, walk_non_atomic_type};
 use crate::types::{
     BindingContext, BoundMethodType, BoundTypeVarInstance, CallDunderError, CallableBinding,
     CallableType, ClassType, DeclaredType, DictionaryItems, DynamicType, GeneratorTypeMode,
-    InferenceFlags, InternedConstraintSet, InternedType, IntersectionBuilder,
-    KnownBoundMethodType, KnownClass, KnownInstanceType, KnownUnion, LiteralValueType,
-    LiteralValueTypeKind, MemberLookupPolicy, ParamSpecAttrKind, Parameter, Parameters,
-    ProgramEnvironment, PropertyDeprecations, SentinelInstance, Signature, SpecialFormType,
-    SubclassOfType, Type, TypeAliasType, TypeAndQualifiers, TypeContext, TypeQualifiers,
-    TypeVarBoundOrConstraints, TypeVarKind, TypeVarVariance, TypingModule, UnionAccumulator,
-    UnionBuilder, UnionType, any_over_type, binding_type,
-    infer_complete_scope_types, infer_scope_types,
+    InferenceFlags, InternedConstraintSet, InternedType, IntersectionBuilder, KnownBoundMethodType,
+    KnownClass, KnownInstanceType, KnownUnion, LiteralValueType, LiteralValueTypeKind,
+    MemberLookupPolicy, ParamSpecAttrKind, Parameter, Parameters, ProgramEnvironment,
+    PropertyDeprecations, SentinelInstance, Signature, SpecialFormType, SubclassOfType, Type,
+    TypeAliasType, TypeAndQualifiers, TypeContext, TypeQualifiers, TypeVarBoundOrConstraints,
+    TypeVarKind, TypeVarVariance, TypingModule, UnionAccumulator, UnionBuilder, UnionType,
+    any_over_type, binding_type, infer_complete_scope_types, infer_scope_types,
     is_discarded_dict_key_assignment, todo_type,
 };
 use crate::{AnalysisSettings, Db, DisplaySettings, FxIndexSet, FxOrderSet, SemanticModel};
@@ -7296,11 +7295,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     | ast::Expr::ListComp(_)
                     | ast::Expr::DictComp(_)
                     | ast::Expr::SetComp(_) => true,
-                    ast::Expr::Call(call) => empty_collection_constructor(call).is_some_and(|known| {
-                        self.try_expression_type(&call.func)
-                            .and_then(Type::as_class_literal)
-                            .is_some_and(|class| class.is_known(db, known))
-                    }),
+                    ast::Expr::Call(call) => {
+                        empty_collection_constructor(call).is_some_and(|known| {
+                            self.try_expression_type(&call.func)
+                                .and_then(Type::as_class_literal)
+                                .is_some_and(|class| class.is_known(db, known))
+                        })
+                    }
                     _ => false,
                 };
                 let contexts = overloads_with_binding
@@ -7333,17 +7334,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         }
                         if fresh_collection
                             && let Some(context) = overload.fresh_collection_argument_context(
-                            db,
-                            env,
-                            constraints,
-                            binding,
-                            argument_types,
-                            argument_index,
-                            call_expression_tcx,
-                            mode,
-                            ordinary_context,
-                            cache,
-                        ) {
+                                db,
+                                env,
+                                constraints,
+                                binding,
+                                argument_types,
+                                argument_index,
+                                call_expression_tcx,
+                                mode,
+                                ordinary_context,
+                                cache,
+                            )
+                        {
                             return Some(context);
                         }
                         ordinary_context()

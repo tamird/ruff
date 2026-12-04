@@ -270,7 +270,8 @@ use crate::narrowing_constraints::{
 };
 use crate::place::{PlaceExprRef, ScopedPlaceId};
 use crate::predicate::{
-    BooleanGuard, Predicate, PredicateNode, PredicateOrLiteral, Predicates, PredicatesBuilder, ScopedPredicateId,
+    BooleanGuard, Predicate, PredicateNode, PredicateOrLiteral, Predicates, PredicatesBuilder,
+    ScopedPredicateId,
 };
 use crate::reachability_constraints::{
     ReachabilityConstraints, ReachabilityConstraintsBuilder, ScopedReachabilityConstraintId,
@@ -1456,7 +1457,9 @@ impl<'db> UseDefMap<'db> {
     }
 
     pub(crate) fn is_range_in_type_checking_block(&self, range: TextRange) -> bool {
-        self.reachability.ranges_containing(range).any(|info| info.in_type_checking_block)
+        self.reachability
+            .ranges_containing(range)
+            .any(|info| info.in_type_checking_block)
     }
 
     /// Candidate value identity for an occurrence, requiring a semantic stability proof.
@@ -4338,11 +4341,7 @@ mod tests {
 
         let mut pending = PendingReachability::default();
         let root = pending.current;
-        pending.push(
-            reach_a,
-            narrow_a,
-            reach_a,
-        );
+        pending.push(reach_a, narrow_a, reach_a);
         let common = pending.current;
         let current_reachability = reachability.add_and_constraint(reach_a, reach_b);
         pending.push(reach_b, narrow_b, current_reachability);

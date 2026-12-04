@@ -204,7 +204,9 @@ pub fn unused_bindings(db: &dyn Db, file: ProgramFile<'_>) -> Box<[UnusedBinding
         let symbol = index.place_table(file_scope_id).symbol(symbol_id);
         let name = symbol.name().as_str();
         if kind.is_parameter_def() {
-            let is_method_scope = index.class_definition_of_method(db, file_scope_id).is_some();
+            let is_method_scope = index
+                .class_definition_of_method(db, file_scope_id)
+                .is_some();
             let method_has_stub_body = is_method_scope
                 && scope.node().as_function().is_some_and(|function| {
                     crate::types::function::function_has_stub_body(function.node(&parsed), index)

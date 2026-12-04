@@ -31,14 +31,13 @@ use crate::ast_node_ref::AstNodeRef;
 use crate::definition::{
     AnnotatedAssignmentDefinitionNodeRef, AssignmentDefinitionNodeRef, BindingsOwner,
     CaptureResolution, ComprehensionDefinitionNodeRef, Definition, DefinitionCategory,
-    DefinitionKind, DefinitionNodeKey, DefinitionNodeRef, DefinitionState,
-    DictKeyAssignmentKeyRef, DictKeyAssignmentNodeRef, ExceptHandlerDefinitionNodeRef,
-    ForStmtDefinitionNodeRef, ImportDefinitionNodeRef, ImportFromDefinitionNodeRef,
-    ImportFromSubmoduleDefinitionNodeRef, LambdaParameterDefinitionNodeRef,
-    LoopHeaderDefinitionNodeRef, LoopStmtRef, MatchPatternDefinitionNodeRef,
-    NestedBindingExecution, NestedBindingsDefinitionKind, ParameterDefinitionNodeRef,
-    ProvidedBinding, ProvidedBindingDefinitionKind, ProvidedStatement, StarImportDefinitionNodeRef,
-    TargetKind, WithItemDefinitionNodeRef,
+    DefinitionKind, DefinitionNodeKey, DefinitionNodeRef, DefinitionState, DictKeyAssignmentKeyRef,
+    DictKeyAssignmentNodeRef, ExceptHandlerDefinitionNodeRef, ForStmtDefinitionNodeRef,
+    ImportDefinitionNodeRef, ImportFromDefinitionNodeRef, ImportFromSubmoduleDefinitionNodeRef,
+    LambdaParameterDefinitionNodeRef, LoopHeaderDefinitionNodeRef, LoopStmtRef,
+    MatchPatternDefinitionNodeRef, NestedBindingExecution, NestedBindingsDefinitionKind,
+    ParameterDefinitionNodeRef, ProvidedBinding, ProvidedBindingDefinitionKind, ProvidedStatement,
+    StarImportDefinitionNodeRef, TargetKind, WithItemDefinitionNodeRef,
 };
 use crate::expression::{Expression, ExpressionContext, ExpressionKind};
 use crate::frozen::{FrozenMap, FrozenSet};
@@ -67,10 +66,10 @@ use crate::statement::StatementInner;
 use crate::symbol::{ScopedSymbolId, Symbol};
 use crate::unpack::{Unpack, UnpackKind, UnpackPosition, UnpackValue};
 use crate::use_def::{
-    BindingWithConstraints,
-    BindingKind, EnclosingSnapshotKey, FlowSnapshot, FutureDefinitions, ImportedQualifierAction,
-    LiveBinding, LiveBindingStatus, PreviousDefinitions, ScopedDefinitionId,
-    ScopedEnclosingSnapshotId, StubParameter, StubParameters, UseDefMapBuilder, UseDefMaps,
+    BindingKind, BindingWithConstraints, EnclosingSnapshotKey, FlowSnapshot, FutureDefinitions,
+    ImportedQualifierAction, LiveBinding, LiveBindingStatus, PreviousDefinitions,
+    ScopedDefinitionId, ScopedEnclosingSnapshotId, StubParameter, StubParameters, UseDefMapBuilder,
+    UseDefMaps,
 };
 use crate::{
     AncestorsIter, EvaluationMode, LoopHeader, LoopHeaderId, NarrowingAliasPredicate,
@@ -1493,7 +1492,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             return;
         };
         let Some(call) = self
-            .narrowing_aliases.by_name
+            .narrowing_aliases
+            .by_name
             .get(&name.id)
             .and_then(|alias| alias.expression.as_call_expr())
         else {
@@ -1845,8 +1845,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             // Loop headers are retrieved through the loop token.
             DefinitionNodeRef::LoopHeader(_) => {}
             DefinitionNodeRef::ImportStar(_) => {
-                self.ast_ids
-                    .definition_group(node.key()).push(definition);
+                self.ast_ids.definition_group(node.key()).push(definition);
             }
             _ => {
                 let previous = self
@@ -3711,7 +3710,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
     fn declare_parameters(&mut self, parameters: &'ast ast::Parameters, parameter_only: bool) {
         let nodes = parameter_nodes(parameters);
-        if parameter_only && self.file_kind == ProgramFileKind::Stub && !self.in_type_checking_block {
+        if parameter_only && self.file_kind == ProgramFileKind::Stub && !self.in_type_checking_block
+        {
             // These bodies have no control flow. Inside a TYPE_CHECKING block we still
             // need the map to retain the ranges of statements guarded by the block.
             self.current_use_def_map_mut().stub_parameters = Some(StubParameters::Deferred);
@@ -4161,42 +4161,42 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                         self.ast_ids.record_expression(expr, self.current_scope());
                     }
                     self.record_exception_checkpoint();
-                if let ast::Expr::Subscript(subscript) = expr {
-                    self.record_successful_subscript(subscript);
-                }
-
-                if let ast::Expr::Subscript(subscript) = expr
-                    && subscript.ctx == ast::ExprContext::Store
-                {
-                    match self.current_assignment() {
-                        Some(CurrentAssignment::Assign {
-                            node: _,
-                            unpack: _,
-                            owner: _,
-                        }) => {
-                            self.record_contents_store(subscript);
-                            self.record_collection_use(&subscript.value);
-                        }
-                        Some(CurrentAssignment::AnnAssign { node, pending: _ }) => {
-                            if node.value.is_some() {
-                                self.record_contents_store(subscript);
-                            }
-                        }
-                        // Augmented assignments record the operation's result after the RHS.
-                        Some(CurrentAssignment::AugAssign(_)) => {}
-                        Some(_) => self.record_contents_effect(
-                            &subscript.value,
-                            crate::definition::DictionaryContentsEffect::UnknownMutation,
-                        ),
-                        None => {}
+                    if let ast::Expr::Subscript(subscript) = expr {
+                        self.record_successful_subscript(subscript);
                     }
-                }
 
-                if let ast::Expr::Subscript(subscript) = expr
-                    && subscript.ctx == ast::ExprContext::Load
-                {
-                    self.record_contents_snapshot(expr, &[&subscript.value]);
-                }
+                    if let ast::Expr::Subscript(subscript) = expr
+                        && subscript.ctx == ast::ExprContext::Store
+                    {
+                        match self.current_assignment() {
+                            Some(CurrentAssignment::Assign {
+                                node: _,
+                                unpack: _,
+                                owner: _,
+                            }) => {
+                                self.record_contents_store(subscript);
+                                self.record_collection_use(&subscript.value);
+                            }
+                            Some(CurrentAssignment::AnnAssign { node, pending: _ }) => {
+                                if node.value.is_some() {
+                                    self.record_contents_store(subscript);
+                                }
+                            }
+                            // Augmented assignments record the operation's result after the RHS.
+                            Some(CurrentAssignment::AugAssign(_)) => {}
+                            Some(_) => self.record_contents_effect(
+                                &subscript.value,
+                                crate::definition::DictionaryContentsEffect::UnknownMutation,
+                            ),
+                            None => {}
+                        }
+                    }
+
+                    if let ast::Expr::Subscript(subscript) = expr
+                        && subscript.ctx == ast::ExprContext::Load
+                    {
+                        self.record_contents_snapshot(expr, &[&subscript.value]);
+                    }
                     let Some(place) = place else { return };
                     self.add_place(place)
                 };
@@ -4215,7 +4215,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     {
                         current_statement
                             .collection_uses
-                            .push(CollectionUse::Resolved { definition: collection_def, expression: expr.into() });
+                            .push(CollectionUse::Resolved {
+                                definition: collection_def,
+                                expression: expr.into(),
+                            });
                     }
                 }
 
@@ -6429,10 +6432,15 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
                     }));
                 let definition = self.new_definition(place, kind);
                 let previous = self.ast_ids.record_single_definition(key, definition);
-                assert!(previous.is_none(), "provided binding targets must be unique");
+                assert!(
+                    previous.is_none(),
+                    "provided binding targets must be unique"
+                );
                 self.record_definition(place, definition, None);
                 self.record_contents_initializer(definition);
-                self.ast_ids.definition_group(statement_key).push(definition);
+                self.ast_ids
+                    .definition_group(statement_key)
+                    .push(definition);
             }
             return;
         }
@@ -7047,15 +7055,16 @@ impl<'ast> CurrentStatement<'ast, '_> {
                 assign.targets.as_slice(),
                 [ast::Expr::Subscript(target)] if std::ptr::eq(target.value.as_ref(), expr)
             ),
-            ast::Stmt::Expr(stmt) => stmt
-                .value
-                .as_call_expr()
-                .is_some_and(|call| match call.func.as_ref() {
-                    ast::Expr::Attribute(attr) => std::ptr::eq(attr.value.as_ref(), expr),
-                    // The call visitor records which names were direct arguments.
-                    ast::Expr::Name(_) => expr.is_name_expr(),
-                    _ => false,
-                }),
+            ast::Stmt::Expr(stmt) => {
+                stmt.value
+                    .as_call_expr()
+                    .is_some_and(|call| match call.func.as_ref() {
+                        ast::Expr::Attribute(attr) => std::ptr::eq(attr.value.as_ref(), expr),
+                        // The call visitor records which names were direct arguments.
+                        ast::Expr::Name(_) => expr.is_name_expr(),
+                        _ => false,
+                    })
+            }
             _ => false,
         }
     }
