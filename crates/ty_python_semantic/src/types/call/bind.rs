@@ -8829,6 +8829,15 @@ impl<'a, 'db> CallInference<'a, 'db> {
             }
             inference
         };
+        self.validate_return_type(inference, return_context, allow_deferred_return)
+    }
+
+    fn validate_return_type(
+        &self,
+        inference: TypeVarInference<'db>,
+        return_context: Option<(Type<'db>, Type<'db>)>,
+        allow_deferred_return: bool,
+    ) -> Result<(TypeVarInference<'db>, Type<'db>, bool), Vec<SpecializationError<'db>>> {
         let (return_ty, arguments_validated) =
             self.select_return_type(inference, allow_deferred_return);
 

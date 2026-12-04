@@ -36,8 +36,15 @@ impl Support {
         &mut self,
         storage: &ConstraintSetStorage<'_>,
         constraints: impl Iterator<Item = ConstraintId> + Clone,
-    ) {
+    ) -> bool {
+        let typevar_count = storage.typevars.len()
+            + storage.compacted.as_ref().map_or(0, |inner| inner.typevars.len());
         loop {
+            let support_len = self.iter_chunks().map(|chunk| chunk.count_ones() as usize).sum::<usize>();
+            if support_len == typevar_count {
+                return true;
+            }
+
             let mut any_added = false;
             for constraint in constraints.clone() {
                 let constraint_support = storage.constraint_support(constraint);
@@ -50,7 +57,7 @@ impl Support {
             }
 
             if !any_added {
-                return;
+                return false;
             }
         }
     }

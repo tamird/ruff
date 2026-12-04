@@ -381,7 +381,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         storage: &mut ConstraintSetStorage<'db>,
         path: &mut PathAssignments,
         polarity: Polarity,
-    ) -> ControlFlow<ProjectionError, bool> {
+    ) -> ControlFlow<ProjectionError, Satisfiability> {
         let node = self.original_node;
         // Bounded callers account for each visit in the exact traversal.
         if polarity == Polarity::Negative
@@ -390,13 +390,13 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         {
             let snapshot = path.snapshot();
             if self.has_all_negative_counterexample(db, env, storage, path, &atoms)? {
-                return ControlFlow::Continue(false);
+                return ControlFlow::Continue(Satisfiability::Satisfiable);
             }
             // Keep discovered rules for the fallback, as when backtracking to a sibling.
             path.truncate(&snapshot);
         }
         self.node_is_satisfiable_on_path(db, env, storage, path, polarity, node, None)
-            .map_continue(|satisfiable| satisfiable == Satisfiability::Unsatisfiable)
+
     }
 
     /// Visit a BDD node and all of its descendants. We will add pending candidate solutions for
@@ -454,7 +454,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                     Self::constrained_assignments(path)
                         .chain(validations.into_iter().flat_map(Validations::constraints))
                         .map(AtomicConstraintId::into_inner),
-                )?;
+                );
                 if let Some(node_support) = storage.node_support(node)
                     && visible_typevars.overlaps_with(node_support)
                 {
@@ -3543,7 +3543,7 @@ mod tests {
     use crate::db::tests::setup_db;
     use crate::types::TypeVarVariance;
     use crate::types::constraints::tests::quantify_constraint;
-    use crate::types::constraints::{SolutionPaths, Solutions, UnboundedSolutionLimits};
+    use crate::types::constraints::{SolutionPaths, Solutions};
     use ruff_python_ast::name::Name;
 
     use crate::place::global_symbol;
@@ -3598,11 +3598,13 @@ mod tests {
         let relation = ConstraintSet::constrain_typevar_lower_bound(
             db,
             &env,
-            &builder,
+            builder.unlimited(),
             ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             target,
             lower,
         );
+        let relation = relation.diagram()?;
         let mut storage = builder.storage.borrow_mut();
         let root = storage.interior_node_data(relation.node);
         let lower_atom = root
@@ -3614,24 +3616,25 @@ mod tests {
         // witness work rather than fabricating a proof outcome. First assert that this
         // fixture reaches the fixed-upper-bound query itself, so another incomplete path
         // cannot make the caller assertions pass accidentally.
-        let mut path =
-            relation
-                .node
-                .path_assignments(db, &env, &mut storage, relation.source_order);
+        let source_orders = storage.calculate_source_orders(relation.source_order);
+        let mut path = relation.node.path_assignments(db, &env, &mut storage, &source_orders);
         assert!(path.assume(
             db,
             &env,
             &mut storage,
+            inferable,
             lower_atom.when_true(),
-            UnspecializedTypeVarPolicy::Ignore
-        ));
+            UnspecializedTypeVarPolicy::Ignore,
+            &ConstructionBudget::Unlimited,
+        )?);
         let source_orders = storage.calculate_source_orders(relation.source_order);
-        let mut walker = SolutionWalker::new(
+        let (mut walker, _) = SolutionWalker::for_node(
             db,
+            &env,
             &mut storage,
             source_orders,
             inferable,
-            UnboundedSolutionLimits,
+            SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
             (relation.node, relation.source_order),
         );
         walker.witness_budget = ProjectionTypeBudget::new(0);
@@ -3646,19 +3649,16 @@ mod tests {
         // Walk the original relation with its real declaration support. The terminal owner
         // performs upper-bound validation, then failure attribution when no path was certified.
         let source_orders = storage.calculate_source_orders(relation.source_order);
-        let mut walker = SolutionWalker::new(
+        let (mut walker, mut path) = SolutionWalker::for_node(
             db,
+            &env,
             &mut storage,
             source_orders,
             inferable,
-            UnboundedSolutionLimits,
+            SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
             (relation.node, relation.source_order),
         );
         walker.witness_budget = ProjectionTypeBudget::new(0);
-        let mut path =
-            relation
-                .node
-                .path_assignments(db, &env, &mut storage, relation.source_order);
         let support = storage.node_support(relation.node).cloned();
         let ControlFlow::Continue(()) = walker.visit_node(
             db,
@@ -3668,7 +3668,9 @@ mod tests {
             support.as_ref(),
             Polarity::Positive,
             relation.node,
-        );
+        ) else {
+            anyhow::bail!("unbounded traversal unexpectedly stopped");
+        };
         assert!(walker.incomplete);
         assert!(
             walker.pending.is_empty(),
@@ -3704,22 +3706,24 @@ mod tests {
         let body = ConstraintSet::constrain_typevar_equivalence_bound(
             db,
             &env,
-            &builder,
+            builder.unlimited(),
             ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             Type::TypeVar(free),
         );
         // Truth normalization would settle this query before the walker's budget is used.
         let scoped = quantify_constraint(db, body, TypeVarSet::from_typevars(db, [local]));
-        let negative = scoped.negate(db, &builder);
+        let negative = scoped.negate(db, builder.unlimited()).diagram().unwrap();
         let mut storage = builder.storage.borrow_mut();
         let source_orders = storage.calculate_source_orders(negative.source_order);
-        let mut walker = SolutionWalker::new(
+        let (mut walker, _) = SolutionWalker::for_node(
             db,
+            &env,
             &mut storage,
-            source_orders,
+            source_orders.clone(),
             TypeVarSet::None,
-            UnboundedSolutionLimits,
+            SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
             (negative.node, negative.source_order),
         );
         // Local=Free is a complete witness under every outer specialization. Proving it
@@ -3729,7 +3733,7 @@ mod tests {
             let mut path =
                 negative
                     .node
-                    .path_assignments(db, &env, &mut storage, negative.source_order);
+                    .path_assignments(db, &env, &mut storage, &source_orders);
             let ControlFlow::Continue(actual) = walker.node_is_satisfiable_on_path(
                 db,
                 &env,
@@ -3738,7 +3742,9 @@ mod tests {
                 Polarity::Positive,
                 negative.node,
                 None,
-            );
+            ) else {
+                panic!("unbounded traversal unexpectedly stopped");
+            };
             assert_eq!(actual, expected);
         }
         // An unresolved sibling does not obscure an independently certified solution.
@@ -3751,12 +3757,14 @@ mod tests {
             Polarity::Positive,
             ALWAYS_TRUE,
             None,
-        );
+        ) else {
+            panic!("unbounded traversal unexpectedly stopped");
+        };
         assert_eq!(actual, Satisfiability::Satisfiable);
         let mut path =
             negative
                 .node
-                .path_assignments(db, &env, &mut storage, negative.source_order);
+                .path_assignments(db, &env, &mut storage, &source_orders);
         let ControlFlow::Continue(()) = walker.visit_node(
             db,
             &env,
@@ -3765,7 +3773,9 @@ mod tests {
             None,
             Polarity::Positive,
             negative.node,
-        );
+        ) else {
+            panic!("unbounded traversal unexpectedly stopped");
+        };
         let candidates = walker.finish();
         drop(storage);
         assert_eq!(

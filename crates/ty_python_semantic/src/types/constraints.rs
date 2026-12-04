@@ -3618,15 +3618,18 @@ impl NodeId {
             .continue_ok();
         *limits = walker.limits();
         if polarity == Polarity::Positive {
-            if let Ok(result) = result
+            if let Ok(Satisfiability::Satisfiable | Satisfiability::Unsatisfiable) = result
                 && storage.satisfiability_cycles == cycles
             {
-                storage.never_satisfied_cache.insert(key, Some(result));
+                storage.never_satisfied_cache.insert(
+                    key,
+                    Some(result == Ok(Satisfiability::Unsatisfiable)),
+                );
             } else {
                 storage.never_satisfied_cache.remove(&key);
             }
         }
-        result
+        result.map(|outcome| outcome == Satisfiability::Unsatisfiable)
     }
 
     /// Returns the negation of this BDD.
