@@ -8597,13 +8597,20 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // Each expression supplies exactly one element of the final tuple, so use its
         // type directly instead of looking it up again when constructing the tuple.
         if !has_starred && !promote {
-            return Type::heterogeneous_tuple(
-                db,
-                env,
-                elts.iter().map(|elt| {
-                    self.infer_expression(elt, tcx.with_expected_type(annotated_elt_tys.next()))
-                }),
-            );
+            let infer_join = elts.len() >= 2
+                && elts.iter().all(ast::Expr::is_name_expr)
+                && self.scope().node(db).scope_kind() == ScopeKind::Function;
+            let elements = elts.iter().map(|elt| {
+                self.infer_expression(elt, tcx.with_expected_type(annotated_elt_tys.next()))
+            });
+            if infer_join {
+                // The join reads the committed name types, so infer every element first.
+                let elements: SmallVec<[_; 4]> = elements.collect();
+                return self
+                    .joined_tuple_type(elts)
+                    .unwrap_or_else(|| Type::heterogeneous_tuple(db, env, elements));
+            }
+            return Type::heterogeneous_tuple(db, env, elements);
         }
 
         // TODO: this is a simplification for now.
@@ -8627,10 +8634,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 TypeContext::default()
             };
             self.infer_expression(elt, element_tcx);
-        }
-
-        if let Some(correlated) = self.joined_tuple_type(elts) {
-            return correlated;
         }
 
         // Infer expressions once, in evaluation order and with their type context, before
@@ -8683,16 +8686,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
         let env = self.program_environment();
         let scope = self.scope();
-        if scope.node(db).scope_kind() != ScopeKind::Function
-            || elements.len() < 2
-            || tuple_literal_needs_promotion(elements)
-            || !elements.iter().all(ast::Expr::is_name_expr)
-            || !elements.iter().any(|element| {
-                self.expression_type(element)
-                    .resolve_type_alias(db)
-                    .is_bool(db)
-            })
-        {
+        if !elements.iter().any(|element| {
+            self.expression_type(element)
+                .resolve_type_alias(db)
+                .is_bool(db)
+        }) {
             return None;
         }
         let places = place_table(db, scope);
