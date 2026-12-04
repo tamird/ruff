@@ -1302,7 +1302,9 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                         Polarity::Positive,
                         existential_body,
                         &never_cache,
-                        prune_path,
+                        // A local's evidence can constrain a caller through its declaration.
+                        // Keep the body until those declarations have been checked on this path.
+                        &never_prune,
                         &|this, storage, path| {
                             this.validate_satisfied_path(
                                 db,
