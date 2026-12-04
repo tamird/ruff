@@ -2393,7 +2393,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                     return None;
                 }
                 let nominal_constraints =
-                    self.narrow_attribute_path(inference, attribute, None, |attribute_type| {
+                    self.narrow_attribute_path(inference, attribute, |attribute_type| {
                         let truthiness = attribute_type.bool(db, &self.env);
                         if is_positive {
                             truthiness.may_be_true()
