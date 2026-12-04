@@ -126,7 +126,8 @@ pub(crate) fn references(
     let search = LocalReferenceSearch {
         target_text: &target_text,
         matcher: NameMatcher::new(&target_text),
-        target_definitions,
+        target_definitions: target_definitions.as_slice(),
+        include_declaration: !matches!(mode, ReferencesMode::ReferencesSkipDeclaration),
         import_alias_resolution,
         fixture_resolution,
     };
@@ -149,7 +150,7 @@ fn references_for_search(
     is_parameter: bool,
 ) -> Option<Vec<ReferenceTarget>> {
     let source_file = file.file(db);
-    let mut references = references_for_file(db, file, search, mode);
+    let mut references = references_for_file(db, file, search);
     let has_fixture_target = search.fixture_resolution.is_some();
     let search_across_files = matches!(
         mode,
@@ -205,11 +206,11 @@ fn references_for_search(
                             .is_some_and(|definition| definition.program_file(db) == other_file)
                     })
                 {
-                    references_for_file(db, other_file, search, mode)
+                    references_for_file(db, other_file, search)
                 } else {
                     // Outside their defining files, parameters can be referenced via keyword
                     // argument labels (e.g. `f(param=...)`). Only consider keyword arguments here.
-                    references_for_keyword_arguments_in_file(db, other_file, search, mode)
+                    references_for_keyword_arguments_in_file(db, other_file, search)
                 }
             })
             .flat_map_iter(|references| references)
@@ -249,15 +250,7 @@ fn references_for_keyword_arguments_in_file(
     db: &dyn Db,
     file: ProgramFile<'_>,
     search: &LocalReferenceSearch<'_>,
-    mode: ReferencesMode,
 ) -> Vec<ReferenceTarget> {
-    // This path is used for cross-file parameter keyword-label references.
-    // DocumentHighlights is same-file-only and should never route through here.
-    debug_assert!(
-        !matches!(mode, ReferencesMode::DocumentHighlights),
-        "keyword-label cross-file scan should not run in DocumentHighlights mode"
-    );
-
     let parsed = parsed_module(db, file.python_file(db));
     // Reference and rename searches can scan the whole project, so release closed files' ASTs
     // as we go.
@@ -270,7 +263,6 @@ fn references_for_keyword_arguments_in_file(
         tokens: module.tokens(),
         search,
         references: &mut references,
-        mode,
         fixture_match_cache: FxHashMap::default(),
         ancestors: Vec::new(),
     });
@@ -305,13 +297,31 @@ fn is_slots_assignment(node: AnyNodeRef<'_>, value: AnyNodeRef<'_>) -> bool {
     }
 }
 
+/// Find occurrences of `name` in `file` that resolve to any of `definitions`.
+/// Import aliases are matched by their local binding.
+pub fn references_in_file<'db>(
+    db: &'db dyn SemanticDb,
+    file: ProgramFile<'db>,
+    name: &str,
+    definitions: &[ResolvedDefinition<'db>],
+    include_declaration: bool,
+) -> Vec<ReferenceTarget> {
+    let search = LocalReferenceSearch {
+        target_text: name,
+        matcher: NameMatcher::new(name),
+        target_definitions: definitions,
+        include_declaration,
+        import_alias_resolution: ImportAliasResolution::PreserveAliases,
+        fixture_resolution: None,
+    };
+    references_for_file(db, file, &search)
+}
+
 /// Find all references to a local symbol within the current file.
-/// The behavior depends on the provided mode.
 fn references_for_file(
-    db: &dyn Db,
+    db: &dyn SemanticDb,
     file: ProgramFile<'_>,
     search: &LocalReferenceSearch<'_>,
-    mode: ReferencesMode,
 ) -> Vec<ReferenceTarget> {
     let parsed = parsed_module(db, file.python_file(db));
     // Reference and rename searches can scan the whole project, so release closed files' ASTs
@@ -324,7 +334,6 @@ fn references_for_file(
         model: &model,
         search,
         references: &mut references,
-        mode,
         tokens: module.tokens(),
         fixture_match_cache: FxHashMap::default(),
         ancestors: Vec::new(),
@@ -415,7 +424,8 @@ impl<'db> FixtureReferenceTarget<'db> {
         let search = LocalReferenceSearch {
             target_text: &self.name,
             matcher: NameMatcher::new(&self.name),
-            target_definitions: Definitions::new(Vec::new()),
+            target_definitions: &[],
+            include_declaration: !matches!(mode, ReferencesMode::ReferencesSkipDeclaration),
             import_alias_resolution: ImportAliasResolution::PreserveAliases,
             fixture_resolution: Some(self.resolution),
         };
@@ -462,7 +472,8 @@ impl<'db> FixtureReferenceTarget<'db> {
 struct LocalReferenceSearch<'db> {
     target_text: &'db str,
     matcher: NameMatcher<'db>,
-    target_definitions: Definitions<'db>,
+    target_definitions: &'db [ResolvedDefinition<'db>],
+    include_declaration: bool,
     import_alias_resolution: ImportAliasResolution,
     fixture_resolution: Option<FixtureReferenceResolution<'db>>,
 }
@@ -599,7 +610,6 @@ struct LocalReferencesFinder<'a> {
     tokens: &'a Tokens,
     search: &'a LocalReferenceSearch<'a>,
     references: &'a mut Vec<ReferenceTarget>,
-    mode: ReferencesMode,
     fixture_match_cache: FxHashMap<Definition<'a>, bool>,
     ancestors: Vec<AnyNodeRef<'a>>,
 }
@@ -694,7 +704,6 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
                         model: &sub_model,
                         search: self.search,
                         references: self.references,
-                        mode: self.mode,
                         tokens: sub_ast.tokens(),
                         fixture_match_cache: FxHashMap::default(),
                         ancestors: Vec::new(),
@@ -816,17 +825,17 @@ impl<'a> LocalReferencesFinder<'a> {
         // Fall back to Python definitions if fixture matching did not identify this occurrence.
         // A search starting from an explicit fixture-name literal has no Python definitions.
         let ordinary_match = !fixture_match
-            && self.search.target_definitions.iter().next().is_some()
+            && !self.search.target_definitions.is_empty()
             && goto_target
                 .definitions(self.model, self.search.import_alias_resolution)
                 .and_then(|definitions| definitions.goto_declaration(self.model, &goto_target))
-                .is_some_and(|definitions| self.search.target_definitions.intersects(&definitions));
+                .is_some_and(|definitions| definitions.intersects(self.search.target_definitions));
 
         if !fixture_match && !ordinary_match {
             return;
         }
 
-        if matches!(self.mode, ReferencesMode::ReferencesSkipDeclaration) {
+        if !self.search.include_declaration {
             let is_declaration = match kind {
                 // A parameter declares a Python local but references the fixture it requests.
                 // Keep fixture requests even when the fixture declaration is excluded.

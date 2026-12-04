@@ -468,8 +468,12 @@ impl<'db> Definitions<'db> {
     /// underlying definition). Intersection semantics avoid missing valid
     /// references/renames when target ordering differs or when one occurrence
     /// exposes only part of the co-definition set.
-    pub(crate) fn intersects(&self, other: &Self) -> bool {
-        self.iter().any(|definition| other.0.contains(definition))
+    pub(crate) fn intersects(&self, other: &[ResolvedDefinition<'db>]) -> bool {
+        self.iter().any(|definition| other.contains(definition))
+    }
+
+    pub(crate) fn as_slice(&self) -> &[ResolvedDefinition<'db>] {
+        &self.0
     }
 
     pub(crate) fn iter(&self) -> std::slice::Iter<'_, ResolvedDefinition<'db>> {

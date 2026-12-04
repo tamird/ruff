@@ -295,7 +295,10 @@ impl<'a> CallSitesFinder<'a, '_> {
         else {
             return;
         };
-        if !self.target_definitions.intersects(&current_definitions) {
+        if !self
+            .target_definitions
+            .intersects(current_definitions.as_slice())
+        {
             return;
         }
 

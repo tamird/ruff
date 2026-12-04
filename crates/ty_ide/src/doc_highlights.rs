@@ -1,9 +1,8 @@
 use crate::goto::find_goto_target;
-use crate::references::{ReferencesMode, references};
-use crate::{Db, ReferenceTarget};
+use crate::{ReferenceTarget, references_in_file};
 use ruff_text_size::TextSize;
 use ty_python_core::ProgramFile;
-use ty_python_semantic::SemanticModel;
+use ty_python_semantic::{Db, ImportAliasResolution, SemanticModel};
 
 /// Find all document highlights for a symbol at the given position.
 /// Document highlights are limited to the current file only.
@@ -16,11 +15,14 @@ pub fn document_highlights(
     let module = parsed.load(db);
     let model = SemanticModel::new(db, file);
 
-    // Get the definitions for the symbol at the cursor position
     let goto_target = find_goto_target(&model, &module, offset)?;
 
-    // Use DocumentHighlights mode which limits search to current file only
-    references(db, file, &goto_target, ReferencesMode::DocumentHighlights)
+    let name = goto_target.to_string()?;
+    let definitions = goto_target
+        .definitions(&model, ImportAliasResolution::PreserveAliases)?
+        .goto_declaration(&model, &goto_target)?;
+    let highlights = references_in_file(db, file, &name, definitions.as_slice(), true);
+    (!highlights.is_empty()).then_some(highlights)
 }
 
 #[cfg(test)]
