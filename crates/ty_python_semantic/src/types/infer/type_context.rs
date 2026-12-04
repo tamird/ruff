@@ -61,6 +61,9 @@ impl TypeContextKind {
 pub(crate) struct TypeContext<'db> {
     expected_type: Option<Type<'db>>,
     kind: TypeContextKind,
+    /// Forward this hint to collection operands of a nested binary expression. Its parent
+    /// has supplied no expected type for the nested operator's own result.
+    binary_operands_only: bool,
 }
 
 impl Default for TypeContext<'_> {
@@ -84,7 +87,28 @@ impl<'db> TypeContext<'db> {
         Self {
             expected_type,
             kind,
+            binary_operands_only: false,
         }
+    }
+
+    pub(super) fn for_binary_operands(self) -> Self {
+        Self {
+            binary_operands_only: self.expected_type.is_some(),
+            ..self
+        }
+    }
+
+    pub(super) fn binary_contexts(self) -> (Self, Self) {
+        let operands = Self {
+            binary_operands_only: false,
+            ..self
+        };
+        let result = if self.binary_operands_only {
+            Self::default()
+        } else {
+            self
+        };
+        (operands, result)
     }
 
     pub(crate) fn preference(expected_type: Option<Type<'db>>) -> Self {

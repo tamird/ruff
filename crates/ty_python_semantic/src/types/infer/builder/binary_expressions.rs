@@ -79,6 +79,7 @@ const MAX_TUPLE_ADDITION_ELEMENTS: usize = 4096;
 /// State shared across the alternatives of one binary or augmented operation.
 #[derive(Default)]
 pub(super) struct BinaryInferenceState<'db> {
+    result_context: TypeContext<'db>,
     emitted_division_by_zero_diagnostic: bool,
     pub(super) deprecated_functions: Vec<OverloadLiteral<'db>>,
     used_tuple_addition: bool,
@@ -195,13 +196,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             node_index: _,
         } = binary;
 
+        let (operand_context, result_context) = tcx.binary_contexts();
         let (left_ty, right_ty) =
-            match self.infer_binary_expression_operand_types(left, *op, right, tcx) {
+            match self.infer_binary_expression_operand_types(left, *op, right, operand_context) {
                 BinaryExpressionOperandTypes::TypedDictResult(ty) => return ty,
                 BinaryExpressionOperandTypes::Inferred(left_ty, right_ty) => (left_ty, right_ty),
             };
 
-        self.infer_binary_expression_from_types(binary, left_ty, right_ty)
+        self.infer_binary_expression_from_types(binary, left_ty, right_ty, result_context)
     }
 
     /// Evaluate a binary operator whose operands have already been inferred in their type contexts.
@@ -210,9 +212,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         binary: &ast::ExprBinOp,
         left_ty: Type<'db>,
         right_ty: Type<'db>,
+        tcx: TypeContext<'db>,
     ) -> Type<'db> {
         let op = binary.op;
-        let mut state = BinaryInferenceState::default();
+        let mut state = BinaryInferenceState {
+            result_context: tcx,
+            ..Default::default()
+        };
         let return_type =
             self.infer_binary_expression_type(binary.into(), left_ty, right_ty, op, &mut state);
         self.report_deprecated_functions(binary, state.deprecated_functions);
@@ -287,8 +293,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 | ast::Expr::ListComp(_)
                 | ast::Expr::SetComp(_)
                 | ast::Expr::DictComp(_) => tcx,
-                // Also pass `tcx` to nested binary expressions.
-                ast::Expr::BinOp(_) => tcx,
+                // A nested operator can have a different return type from the outer operator.
+                ast::Expr::BinOp(_) => tcx.for_binary_operands(),
                 _ => TypeContext::default(),
             }
         };
@@ -461,6 +467,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             left_ty,
             op,
             right_ty,
+            state.result_context,
         )?;
         state
             .deprecated_functions
@@ -1167,6 +1174,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 left_ty,
                 ast::Operator::BitOr,
                 right_ty,
+                state.result_context,
                 MemberLookupPolicy::META_CLASS_NO_TYPE_FALLBACK,
             )
             .ok()

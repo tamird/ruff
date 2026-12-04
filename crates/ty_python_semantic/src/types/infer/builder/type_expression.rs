@@ -1322,8 +1322,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             && !binary.left.is_dict_expr()
             && !binary.right.is_dict_expr()
         {
-            let value =
-                speculative.infer_binary_expression_from_types(binary, left_value, right_value);
+            let value = speculative.infer_binary_expression_from_types(
+                binary,
+                left_value,
+                right_value,
+                TypeContext::default(),
+            );
             speculative.cycle_recovery.is_none().then_some(value)
         } else {
             None

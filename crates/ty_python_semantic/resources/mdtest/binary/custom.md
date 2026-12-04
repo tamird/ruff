@@ -135,6 +135,32 @@ reveal_type(No() & Yes())  # revealed: Unknown
 reveal_type(No() // Yes())  # revealed: Unknown
 ```
 
+## Expected result of a generic operator
+
+```py
+from typing import TypeVar
+
+T = TypeVar("T")
+
+class Collector:
+    def __add__(self, other: T, /) -> list[T]:
+        return [other]
+
+    def __radd__(self, other: T, /) -> list[T]:
+        return [other]
+
+class Finish:
+    def __radd__(self, values: list[int], /) -> list[int | str]:
+        return list(values)
+
+def check(collector: Collector, value: int):
+    normal: list[int | str] = collector + value
+    reflected: list[int | str] = value + collector
+    chained: list[int | str] = (collector + value) + Finish()
+    narrow: list[int] = collector + value
+    wrong: list[str] = collector + value  # error: [invalid-assignment]
+```
+
 ## Subclass reflections override superclass dunders
 
 ```py

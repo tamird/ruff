@@ -221,22 +221,32 @@ impl<'db> Type<'db> {
         left_ty: Type<'db>,
         op: ast::Operator,
         right_ty: Type<'db>,
+        tcx: TypeContext<'db>,
     ) -> Option<&'db OperatorResult<'db>> {
-        #[salsa::tracked(returns(ref), cycle_initial=|_, _, _, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+        #[salsa::tracked(returns(ref), cycle_initial=|_, _, _, _, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
         fn try_call_bin_op_result_impl<'db>(
             db: &'db dyn Db,
             program: Program<'db>,
             left_ty: Type<'db>,
             op: ast::Operator,
             right_ty: Type<'db>,
+            tcx: TypeContext<'db>,
         ) -> Option<OperatorResult<'db>> {
             let env = &ProgramEnvironment::from_program(program);
-            Type::try_call_bin_op(db, env, left_ty, op, right_ty)
-                .ok()
-                .map(|bindings| OperatorResult::from_bindings(db, env, &bindings))
+            Type::try_call_bin_op_with_policy(
+                db,
+                env,
+                left_ty,
+                op,
+                right_ty,
+                tcx,
+                MemberLookupPolicy::default(),
+            )
+            .ok()
+            .map(|bindings| OperatorResult::from_bindings(db, env, &bindings))
         }
 
-        try_call_bin_op_result_impl(db, env.program(db), left_ty, op, right_ty).as_ref()
+        try_call_bin_op_result_impl(db, env.program(db), left_ty, op, right_ty, tcx).as_ref()
     }
 
     pub(crate) fn try_call_bin_op(
@@ -252,6 +262,7 @@ impl<'db> Type<'db> {
             left_ty,
             op,
             right_ty,
+            TypeContext::default(),
             MemberLookupPolicy::default(),
         )
     }
@@ -262,6 +273,7 @@ impl<'db> Type<'db> {
         left_ty: Type<'db>,
         op: ast::Operator,
         right_ty: Type<'db>,
+        tcx: TypeContext<'db>,
         policy: MemberLookupPolicy,
     ) -> Result<Bindings<'db>, CallBinOpError> {
         // We either want to call lhs.__op__ or rhs.__rop__. The full decision tree from
@@ -296,7 +308,7 @@ impl<'db> Type<'db> {
                     env,
                     reflected_dunder,
                     &mut CallArguments::positional([left_ty]),
-                    TypeContext::default(),
+                    tcx,
                     policy,
                 );
 
@@ -307,7 +319,7 @@ impl<'db> Type<'db> {
                             env,
                             op.dunder(),
                             &mut CallArguments::positional([right_ty]),
-                            TypeContext::default(),
+                            tcx,
                             policy,
                         )
                     })?);
@@ -318,7 +330,7 @@ impl<'db> Type<'db> {
                     env,
                     op.dunder(),
                     &mut CallArguments::positional([right_ty]),
-                    TypeContext::default(),
+                    tcx,
                     policy,
                 );
 
@@ -346,7 +358,7 @@ impl<'db> Type<'db> {
             env,
             op.dunder(),
             &mut CallArguments::positional([right_ty]),
-            TypeContext::default(),
+            tcx,
             policy,
         );
 
@@ -359,7 +371,7 @@ impl<'db> Type<'db> {
                     env,
                     op.reflected_dunder(),
                     &mut CallArguments::positional([left_ty]),
-                    TypeContext::default(),
+                    tcx,
                     policy,
                 )?)
             }
