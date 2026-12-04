@@ -1649,6 +1649,17 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             self.source_orders
                 .extend(storage.calculate_source_orders(source_order));
             covered = continue_if_ok(covered.or(storage, replay, self.limits.construction))?;
+            // A counterexample to the replay must still satisfy the free variables' declarations.
+            let outer_domains = storage.node_support(covered).cloned().map(|support| {
+                Validations::from_support(
+                    db,
+                    env,
+                    storage,
+                    TypeVarSet::All,
+                    &support,
+                    TypeVarSet::None,
+                )
+            });
             let outcome = self.node_is_satisfiable_on_path(
                 db,
                 env,
@@ -1656,7 +1667,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 path,
                 Polarity::Negative,
                 covered,
-                None,
+                outer_domains.as_ref(),
             )?;
             if outcome == Satisfiability::Unsatisfiable {
                 return ControlFlow::Continue(ExistentialProof::Satisfiable);

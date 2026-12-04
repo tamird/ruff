@@ -20,7 +20,7 @@ use crate::types::constraints::{
 use crate::types::generics::AliasPolicy;
 use crate::types::relation::TypeVarEvaluation;
 use crate::types::signatures::CallableSignature;
-use crate::types::typevar::TypeVarSet;
+use crate::types::typevar::{TypeVarDomain, TypeVarSet};
 use crate::types::variance::VarianceInferable;
 use crate::types::visitor::{TypeCollector, TypeVisitor, walk_type_with_recursion_guard};
 use crate::types::{
@@ -587,7 +587,10 @@ impl<'db> AtomicConstraint<'db> {
                 bound.bound == bound.typevar.domain(db).bottom(db)
             }
             AtomicConstraint::ConcreteUpper(bound) => {
-                bound.bound == bound.typevar.domain(db).top(db)
+                let domain = bound.typevar.domain(db);
+                // Any accepts every ordinary type. Keep the positive bound as inference evidence.
+                bound.bound == domain.top(db)
+                    || (domain == TypeVarDomain::Type && bound.bound == Type::any())
             }
             AtomicConstraint::ConcreteEquivalence(_) => false,
             AtomicConstraint::TypeVarRange(bound) => bound.left.is_same_typevar_as(db, bound.right),
