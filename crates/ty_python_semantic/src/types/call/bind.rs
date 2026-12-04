@@ -11458,6 +11458,17 @@ impl<'db> Binding<'db> {
                 }
                 _ => specialize(parameter_type),
             };
+
+            // Until an argument supplies a specialization, the declared bound can guide its
+            // inference. Keep any more specific context supplied by the other arguments.
+            if parameter_type == Type::Dynamic(DynamicType::UnspecializedTypeVar)
+                && let Some(typevar) = original_parameter_type.as_typevar()
+                && let Some(bound) = typevar.typevar(db).upper_bound(db, env)
+            {
+                parameter_type = bound;
+                tcx_kind = TypeContextKind::Validity;
+            }
+
             if let Some(expected_return_ty) = call_expression_tcx.expected_type()
                 && let Some(expected) = self.typevartuple_argument_context(
                     db,
