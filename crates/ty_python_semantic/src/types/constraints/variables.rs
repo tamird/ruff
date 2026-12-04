@@ -242,6 +242,8 @@ pub(super) enum MappedAtomicConstraint<'db> {
         Type<'db>,
         TypeVarSet<'db>,
     ),
+    /// After substitution removes the subject variable, compare the resulting types
+    /// symbolically so the relation retains conditions on any remaining variables.
     Relation(Cow<'db, OwnedConstraintSet<'db>>),
 }
 
@@ -951,7 +953,7 @@ impl<'db> ConcreteLowerBound<'db> {
                 db,
                 env,
                 subject,
-                TypeVarSet::None,
+                TypeVarSet::All,
             )),
         }
     }
@@ -1066,7 +1068,7 @@ impl<'db> ConcreteUpperBound<'db> {
                 db,
                 env,
                 bound,
-                TypeVarSet::None,
+                TypeVarSet::All,
             )),
         }
     }
@@ -1180,7 +1182,7 @@ impl<'db> ConcreteEquivalenceBound<'db> {
                 db,
                 env,
                 bound,
-                TypeVarSet::None,
+                TypeVarSet::All,
             )),
         }
     }
@@ -1311,7 +1313,7 @@ impl<'db> TypeVarRangeBound<'db> {
                 db,
                 env,
                 right,
-                TypeVarSet::None,
+                TypeVarSet::All,
             )),
         }
     }
@@ -1460,7 +1462,7 @@ impl<'db> TypeVarEquivalenceBound<'db> {
                 db,
                 env,
                 right,
-                TypeVarSet::None,
+                TypeVarSet::All,
             )),
         }
     }
