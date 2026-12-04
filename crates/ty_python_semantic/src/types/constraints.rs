@@ -2003,6 +2003,7 @@ impl<'db> ConstraintSetStorage<'db> {
         // instances can share an identity, so only an exact match skips the read.
         if self.compacted.is_none() && self.typevar_cache.is_empty() {
             let Some(&first) = self.typevars.first() else {
+                self.max_typevar_freshness = typevar.freshness(db);
                 return self.typevars.push(typevar);
             };
             let id = TypeVarId::from_usize(0);
