@@ -2243,8 +2243,7 @@ assert_type(normal.value, Scalar)
 # A non-empty shape selects `phantom() -> list[Scalar]`, so the property type is `list[Scalar]`.
 shaped: Normal[tuple[int], Scalar]
 assert_type(shaped.phantom(), list[Scalar])
-# TODO: The receiver constraint `Scalar <: T` should propagate through invariant `list[T]`.
-reveal_type(shaped.value)  # revealed: Unknown
+assert_type(shaped.value, list[Scalar])
 ```
 
 ## Generic implementation consistency with fixed parameters
@@ -2339,11 +2338,7 @@ def required[T](value: T) -> T:
     return value
 ```
 
-## Incomplete implementation specialization
-
-Ordinary call inference currently loses the rigid caller variable in this nullable input. The
-implementation comparison remains unsupported until that specialization can be completed; it must
-not compare the overload against an unresolved implementation variable.
+## Generic calls with nullable inputs
 
 ```toml
 [environment]
@@ -2355,7 +2350,7 @@ def nullable[U](value: U | None = None) -> U | None:
     return value
 
 def caller[T](value: T):
-    reveal_type(nullable(value))  # revealed: Unknown | None
+    reveal_type(nullable(value))  # revealed: T@caller | None
 ```
 
 ## Generic overloads with nongeneric implementations
