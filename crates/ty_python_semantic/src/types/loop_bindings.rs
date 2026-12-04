@@ -380,7 +380,7 @@ def select(rows: list[tuple[bool, list[str], str]]) -> str:
             if name.id != "name" {
                 continue;
             }
-            let use_def = index.use_def_map(scope);
+            let use_def = index.use_def_map(&db, scope);
             for alternative in use_def.bindings_at_use(use_id) {
                 let DefinitionState::Defined(definition) = alternative.binding else {
                     continue;

@@ -1067,7 +1067,7 @@ def wrong[T](value: T) -> T: ...
         donor_function.type_params.as_ref().unwrap().type_params.as_slice(),
         [ast::TypeParam::TypeVar(parameter)]
             if definitions.len() == 1 && definitions[0].definition()
-                == Some(semantic_index(&db, donor).expect_single_definition(parameter))
+                == Some(semantic_index(&db, donor).expect_single_definition(&db, parameter))
     );
     Ok(())
 }
@@ -1207,7 +1207,7 @@ fourth = native('ok')
         if function.name.as_str() != "default" && function.name.as_str() != "native" {
             continue;
         }
-        let definition = semantic_index(&db, program).expect_single_definition(function);
+        let definition = semantic_index(&db, program).expect_single_definition(&db, function);
         let function = crate::types::infer::infer_definition_types(&db, definition)
             .function_type(definition)
             .unwrap();
@@ -1278,7 +1278,7 @@ fn external_generic_function_requires_one_complete_donor() -> anyhow::Result<()>
         let program = db.program_file(system_path_to_file(&db, "/src/main.py")?);
         let module = parsed_module(&db, program.python_file(&db)).load(&db);
         let function = module.suite()[0].as_function_def_stmt().unwrap();
-        let definition = semantic_index(&db, program).expect_single_definition(function);
+        let definition = semantic_index(&db, program).expect_single_definition(&db, function);
         let function = crate::types::infer::infer_definition_types(&db, definition)
             .function_type(definition)
             .unwrap();
@@ -1518,7 +1518,7 @@ fn semantic_file_kind_is_independent_of_parser_grammar() -> anyhow::Result<()> {
             let [ast::Stmt::AnnAssign(assignment), ..] = module.suite().as_slice() else {
                 panic!("expected the value declaration");
             };
-            let definition = semantic_index(&db, file).expect_single_definition(assignment);
+            let definition = semantic_index(&db, file).expect_single_definition(&db, assignment);
             let resolved = crate::ResolvedDefinition::Definition(definition);
             assert_eq!(resolved.program_file(&db), Some(file));
             let mapped = crate::types::ide_support::map_stub_definition(&db, &resolved, None);
@@ -2375,8 +2375,8 @@ fn supplied_class_identity_can_use_empty_declarations() -> anyhow::Result<()> {
             panic!("expected the nested declarations");
         };
         let index = semantic_index(&db, file);
-        let class_definition = index.expect_single_definition(class);
-        let function_definition = index.expect_single_definition(function);
+        let class_definition = index.expect_single_definition(&db, class);
+        let function_definition = index.expect_single_definition(&db, function);
         let supplied = |definition| {
             ProvidedClass {
                 name: Name::new_static("Key"),
@@ -2399,7 +2399,7 @@ fn supplied_class_identity_can_use_empty_declarations() -> anyhow::Result<()> {
         let ast::Expr::Name(target) = target else {
             panic!("expected a name assignment");
         };
-        assert_eq!(supplied(index.expect_single_definition(target)), None);
+        assert_eq!(supplied(index.expect_single_definition(&db, target)), None);
     }
     let events = db.take_salsa_events();
     for query in [
@@ -2836,7 +2836,7 @@ fn supplied_export_refinements_keep_source_resolution() -> anyhow::Result<()> {
             let [ast::Stmt::AnnAssign(declaration)] = native_module.suite().as_slice() else {
                 panic!("expected the exported declaration");
             };
-            let expected = semantic_index(&db, native).expect_single_definition(declaration);
+            let expected = semantic_index(&db, native).expect_single_definition(&db, declaration);
             assert_eq!(
                 definitions,
                 [crate::ResolvedDefinition::Definition(expected)]
@@ -3043,7 +3043,7 @@ fn supplied_annotation_names_use_the_declaration_scope() -> anyhow::Result<()> {
     let module = parsed_module(&db, file.python_file(&db)).load(&db);
     let class = module.suite()[0].as_class_def_stmt().unwrap();
     let function = module.suite()[1].as_function_def_stmt().unwrap();
-    let expected = semantic_index(&db, file).expect_single_definition(class);
+    let expected = semantic_index(&db, file).expect_single_definition(&db, class);
     let model = SemanticModel::new(&db, file);
     for owner in [
         function.node_index().load(),
@@ -3392,7 +3392,7 @@ fn assignment_annotation_hover_does_not_infer_an_unrelated_initializer() -> anyh
     let module = parsed_module(&db, file.python_file(&db)).load(&db);
     let assignment = module.suite()[1].as_assign_stmt().unwrap();
     let target = assignment.targets[0].as_name_expr().unwrap();
-    let definition = semantic_index(&db, file).expect_single_definition(target);
+    let definition = semantic_index(&db, file).expect_single_definition(&db, target);
     assert_function_query_was_not_run(
         &db,
         crate::types::infer_definition_types,

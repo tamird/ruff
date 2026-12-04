@@ -2995,7 +2995,7 @@ mod tests {
             .next()
             .expect("the fixture defines one function")
             .0;
-        let use_def = index.use_def_map(scope);
+        let use_def = index.use_def_map(&db, scope);
         let BooleanGuard {
             definition,
             expression,

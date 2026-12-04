@@ -1564,7 +1564,7 @@ mod tests {
                             assert!(!conflict);
                             // Truth agrees across provenance, but a declaration alone must not become
                             // new inference evidence.
-                            assert_eq!(path.assignment_holds(second.when_true()), first == second);
+                            assert_eq!(path.assignments.contains_key(&second.when_true()), first == second);
                             for other in different {
                                 path.walk_edge(
                                     db,
@@ -1637,11 +1637,11 @@ mod tests {
         );
         let mut storage = builder.storage.borrow_mut();
         let exact = storage
-            .interior_node_data(exact.node)
+            .interior_node_data(exact.diagram().unwrap().node)
             .constraint
             .expect_atomic(&storage);
         let lower = storage
-            .interior_node_data(lower.node)
+            .interior_node_data(lower.diagram().unwrap().node)
             .constraint
             .expect_atomic(&storage);
         let mut path = PathAssignments::default();
@@ -1832,6 +1832,7 @@ mod tests {
                             &env,
                             builder,
                             ConstraintProvenance::INFERRED,
+                            TypeVarSet::All,
                             result,
                             list_local,
                         )
@@ -1841,6 +1842,7 @@ mod tests {
                     &env,
                     builder,
                     TypeVarSet::from_typevars(db, [local]),
+                    TypeVarSet::All,
                 );
                 if negative {
                     relation.negate(db, builder)
@@ -1851,7 +1853,7 @@ mod tests {
             let builder = ConstraintSetBuilder::new();
             let lhs = create_constraint(db, builder.unlimited(), left, KnownClass::Str);
             let rhs = create_constraint(db, builder.unlimited(), right, KnownClass::Int);
-            let set = lhs.and(db, &builder, || rhs).and(db, &builder, || {
+            let set = lhs.and(db, builder.unlimited(), || rhs).and(db, builder.unlimited(), || {
                 ConstraintSet::constrain_typevar_equivalence_bound(
                     db,
                     &env,
@@ -1863,11 +1865,11 @@ mod tests {
             });
             let mut storage = builder.storage.borrow_mut();
             let ante1 = storage
-                .interior_node_data(lhs.node)
+                .interior_node_data(lhs.diagram().unwrap().node)
                 .constraint
                 .expect_atomic(&storage);
             let ante2 = storage
-                .interior_node_data(rhs.node)
+                .interior_node_data(rhs.diagram().unwrap().node)
                 .constraint
                 .expect_atomic(&storage);
             let map = SequentMap {
@@ -1884,9 +1886,9 @@ mod tests {
                     fuel_cost: (),
                 }]))]),
             };
-            let mut path = set
-                .node
-                .path_assignments(db, &env, &mut storage, set.source_order);
+            let set = set.diagram().unwrap();
+            let orders = storage.calculate_source_orders(set.source_order);
+            let mut path = set.node.path_assignments(db, &env, &mut storage, &orders);
             path.add_sequents(db, &env, &mut storage, &map, &ConstructionBudget::Unlimited).unwrap();
             let inferable = TypeVarSet::from_typevars(db, [left, right, result]);
             let support = Support::from_typevar_set(db, &mut storage, inferable);
@@ -1895,15 +1897,16 @@ mod tests {
                 let node = if polarity == Polarity::Positive {
                     set.node
                 } else {
-                    set.node.negate(&mut storage)
+                    set.node.negate(&mut storage, &ConstructionBudget::Unlimited).unwrap()
                 };
                 let orders = storage.calculate_source_orders(set.source_order);
-                let mut walker = SolutionWalker::new(
+                let (mut walker, _) = SolutionWalker::for_node(
                     db,
+                    &env,
                     &mut storage,
                     orders,
                     inferable,
-                    UnboundedSolutionLimits,
+                    SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
                     (set.node, set.source_order),
                 );
                 let ControlFlow::Continue(()) = walker.visit_node(
@@ -1914,7 +1917,9 @@ mod tests {
                     Some(&support),
                     polarity,
                     node,
-                );
+                ) else {
+                    panic!("unlimited fixture traversal exhausted");
+                };
                 let candidates = walker.finish();
                 assert_eq!(
                     !matches!(candidates, CandidateSolutions::Unsatisfiable),
@@ -1961,18 +1966,19 @@ mod tests {
                         &env,
                         builder,
                         ConstraintProvenance::INFERRED,
+                        TypeVarSet::All,
                         result,
                         gradual,
                     )
                 })
-                .reduce_inferable(db, &env, builder, TypeVarSet::from_typevars(db, [local]))
+                .reduce_inferable(db, &env, builder, TypeVarSet::from_typevars(db, [local]), TypeVarSet::All)
         });
         for reverse in [false, true] {
             for reload in [false, true] {
                 let builder = ConstraintSetBuilder::new();
                 let lhs = create_constraint(db, builder.unlimited(), left, KnownClass::Str);
                 let rhs = create_constraint(db, builder.unlimited(), right, KnownClass::Int);
-                let antecedents = lhs.and(db, &builder, || rhs);
+                let antecedents = lhs.and(db, builder.unlimited(), || rhs);
                 let later = ConstraintSet::constrain_typevar_upper_bound(
                     db,
                     &env,
@@ -1981,15 +1987,15 @@ mod tests {
                     result,
                     string,
                 );
-                let explicit = builder.load(db, &env, &relation);
+                let explicit = builder.unlimited().load(db, &env, &relation);
                 let explicit = if reverse {
                     later
-                        .and(db, &builder, || explicit)
-                        .and(db, &builder, || antecedents)
+                        .and(db, builder.unlimited(), || explicit)
+                        .and(db, builder.unlimited(), || antecedents)
                 } else {
                     antecedents
-                        .and(db, &builder, || explicit)
-                        .and(db, &builder, || later)
+                        .and(db, builder.unlimited(), || explicit)
+                        .and(db, builder.unlimited(), || later)
                 };
                 let expected = explicit.solutions(db, &env, inferable).unwrap();
                 assert!(matches!(
@@ -1997,11 +2003,12 @@ mod tests {
                     Solutions::Constrained(SolutionPaths::Complete(_))
                 ));
                 let implicit = if reverse {
-                    later.and(db, &builder, || antecedents)
+                    later.and(db, builder.unlimited(), || antecedents)
                 } else {
-                    antecedents.and(db, &builder, || later)
+                    antecedents.and(db, builder.unlimited(), || later)
                 };
                 let implicit = if reload {
+                    let implicit = implicit.diagram().unwrap();
                     let owned = match implicit.node.node() {
                         Node::Interior(root) => OwnedConstraintSetBuilder::snapshot(
                             &builder.storage.borrow(),
@@ -2012,17 +2019,17 @@ mod tests {
                             unreachable!("test relation is nonterminal")
                         }
                     };
-                    builder.load(db, &env, &owned)
+                    builder.unlimited().load(db, &env, &owned)
                 } else {
                     implicit
                 };
                 let mut storage = builder.storage.borrow_mut();
                 let ante1 = storage
-                    .interior_node_data(lhs.node)
+                    .interior_node_data(lhs.diagram().unwrap().node)
                     .constraint
                     .expect_atomic(&storage);
                 let ante2 = storage
-                    .interior_node_data(rhs.node)
+                    .interior_node_data(rhs.diagram().unwrap().node)
                     .constraint
                     .expect_atomic(&storage);
                 let map = SequentMap {
@@ -2041,19 +2048,19 @@ mod tests {
                         },
                     ]))]),
                 };
-                let mut path =
-                    implicit
-                        .node
-                        .path_assignments(db, &env, &mut storage, implicit.source_order);
+                let implicit = implicit.diagram().unwrap();
+                let orders = storage.calculate_source_orders(implicit.source_order);
+                let mut path = implicit.node.path_assignments(db, &env, &mut storage, &orders);
                 path.add_sequents(db, &env, &mut storage, &map, &ConstructionBudget::Unlimited).unwrap();
                 let support = Support::from_typevar_set(db, &mut storage, inferable);
                 let orders = storage.calculate_source_orders(implicit.source_order);
-                let mut walker = SolutionWalker::new(
+                let (mut walker, _) = SolutionWalker::for_node(
                     db,
+                    &env,
                     &mut storage,
                     orders,
                     inferable,
-                    UnboundedSolutionLimits,
+                    SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
                     (implicit.node, implicit.source_order),
                 );
                 let ControlFlow::Continue(()) = walker.visit_node(
@@ -2064,7 +2071,9 @@ mod tests {
                     Some(&support),
                     Polarity::Positive,
                     implicit.node,
-                );
+                ) else {
+                    panic!("unlimited fixture traversal exhausted");
+                };
                 let candidates = walker.finish();
                 drop(storage);
                 assert_eq!(

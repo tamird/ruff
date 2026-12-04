@@ -2987,7 +2987,7 @@ mod tests {
         let u_context = GenericContext::from_typevar_instances(db, &env, [u]);
         let mapping = TypeMapping::FreshenBoundTypeVars {
             generic_context: u_context,
-            delta: 1,
+            freshening: TypeVarFreshening::Offset(1),
         };
         let visitor = ApplyTypeMappingVisitor::new(&env);
         let fresh_u = u
@@ -3007,7 +3007,7 @@ mod tests {
         let both_context = GenericContext::from_typevar_instances(db, &env, [t, u]);
         let both_mapping = TypeMapping::FreshenBoundTypeVars {
             generic_context: both_context,
-            delta: 1,
+            freshening: TypeVarFreshening::Offset(1),
         };
         let fresh_t = t
             .apply_type_mapping_impl(db, &both_mapping, &ApplyTypeMappingVisitor::new(&env))
@@ -3024,7 +3024,7 @@ mod tests {
         assert_eq!(delta, Some(TypeVarNonce::FIRST.increment().value()));
         let next_mapping = TypeMapping::FreshenBoundTypeVars {
             generic_context: both_context,
-            delta: delta.unwrap_or(1),
+            freshening: TypeVarFreshening::Offset(delta.unwrap_or(1)),
         };
         let next_t = t
             .apply_type_mapping_impl(db, &next_mapping, &ApplyTypeMappingVisitor::new(&env))
@@ -3038,7 +3038,7 @@ mod tests {
                 db,
                 &TypeMapping::FreshenBoundTypeVars {
                     generic_context: mapped_t_context,
-                    delta: 1,
+                    freshening: TypeVarFreshening::Offset(1),
                 },
                 &ApplyTypeMappingVisitor::new(&env),
             )
@@ -3061,7 +3061,7 @@ mod tests {
         let context = GenericContext::from_typevar_instances(&db, &env, [u]);
         let mapping = TypeMapping::FreshenBoundTypeVars {
             generic_context: context,
-            delta: 1,
+            freshening: TypeVarFreshening::Offset(1),
         };
         for domain in [
             TypeVarBoundOrConstraintsEvaluation::LazyUpperBound,
@@ -3378,7 +3378,7 @@ mod tests {
         let context = GenericContext::from_typevar_instances(db, &env, [self_typevar, t]);
         let freshen_mapping = TypeMapping::FreshenBoundTypeVars {
             generic_context: context,
-            delta: 1,
+            freshening: TypeVarFreshening::Offset(1),
         };
         let visitor = ApplyTypeMappingVisitor::new(&env);
         let fresh_t = t
@@ -3397,7 +3397,7 @@ mod tests {
         let projected_context = GenericContext::from_typevar_instances(db, &env, [projected, t]);
         let projected_freshen = TypeMapping::FreshenBoundTypeVars {
             generic_context: projected_context,
-            delta: 1,
+            freshening: TypeVarFreshening::Offset(1),
         };
         let fresh_projected = projected
             .apply_type_mapping_impl(db, &projected_freshen, &visitor)

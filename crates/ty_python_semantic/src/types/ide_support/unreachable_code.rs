@@ -493,7 +493,7 @@ mod tests {
             let target = assignment.targets[0]
                 .as_name_expr()
                 .context("expected local name")?;
-            let definition = semantic_index(&db, program).expect_single_definition(target);
+            let definition = semantic_index(&db, program).expect_single_definition(&db, target);
             let _ = infer_definition_types(&db, definition);
         }
         let statement = function.body.last().context("expected function body")?;

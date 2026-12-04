@@ -448,7 +448,7 @@ def checksum(paths: list[str]) -> None:
                     return None;
                 }
                 index
-                    .use_def_map(scope)
+                    .use_def_map(&db, scope)
                     .bindings_at_use(use_id)
                     .find_map(|binding| {
                         let DefinitionState::Defined(definition) = binding.binding else {
@@ -540,7 +540,7 @@ def checksum(paths: list[str]) -> None:
                 }
                 let scope = definition.scope(&db);
                 for (_, definition, _) in semantic_index(&db, file)
-                    .use_def_map(scope.file_scope_id(&db))
+                    .use_def_map(&db, scope.file_scope_id(&db))
                     .definitions_with_usage()
                 {
                     let DefinitionKind::For(for_stmt) = definition.kind(&db) else {

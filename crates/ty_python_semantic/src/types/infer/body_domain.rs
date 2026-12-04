@@ -1541,7 +1541,7 @@ mod tests {
                         panic!("expected the value target name");
                     };
                     let definition = semantic_index(&db, f.program_file(&db))
-                        .expect_single_definition(value_target);
+                        .expect_single_definition(&db, value_target);
                     assert_eq!(view.definition_type(definition), Some(expected));
                 }
             }
@@ -5042,7 +5042,7 @@ mod tests {
         let outer = module.suite()[1].as_function_def_stmt().unwrap();
         let implementation = outer.body[2].as_function_def_stmt().unwrap();
         let definition =
-            ty_python_core::semantic_index(&db, file).expect_single_definition(implementation);
+            ty_python_core::semantic_index(&db, file).expect_single_definition(&db, implementation);
         let function = infer_definition_types(&db, definition)
             .function_type(definition)
             .unwrap();

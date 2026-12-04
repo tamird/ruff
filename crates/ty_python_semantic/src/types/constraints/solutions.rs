@@ -3604,7 +3604,7 @@ mod tests {
             target,
             lower,
         );
-        let relation = relation.diagram()?;
+        let relation = relation.diagram().expect("unlimited fixture construction");
         let mut storage = builder.storage.borrow_mut();
         let root = storage.interior_node_data(relation.node);
         let lower_atom = root
@@ -3626,7 +3626,7 @@ mod tests {
             lower_atom.when_true(),
             UnspecializedTypeVarPolicy::Ignore,
             &ConstructionBudget::Unlimited,
-        )?);
+        ).expect("unlimited fixture construction"));
         let source_orders = storage.calculate_source_orders(relation.source_order);
         let (mut walker, _) = SolutionWalker::for_node(
             db,

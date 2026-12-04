@@ -6712,17 +6712,19 @@ mod tests {
                 ConstraintSet::constrain_typevar_equivalence_bound(
                     db,
                     &env,
-                    &constraints,
+                    constraints.unlimited(),
                     ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                     value,
                     ty,
                 )
-                .and(db, &constraints, || {
+                .and(db, constraints.unlimited(), || {
                     ConstraintSet::constrain_typevar_equivalence_bound(
                         db,
                         &env,
-                        &constraints,
+                        constraints.unlimited(),
                         ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                         if whole_paramspec {
                             paramspec
                         } else {
@@ -6733,7 +6735,7 @@ mod tests {
                 })
             };
             let relation = arm(int, first, first_shape)
-                .or(db, &constraints, || arm(string, second, second_shape));
+                .or(db, constraints.unlimited(), || arm(string, second, second_shape));
             let mut builder = SpecializationBuilder::new(db, &env, &constraints, context);
             builder.record_constraint_set(relation);
             let inference = builder
@@ -6874,8 +6876,9 @@ mod tests {
         builder.record_constraint_set(ConstraintSet::constrain_typevar_upper_bound(
             db,
             &env,
-            &constraints,
+            constraints.unlimited(),
             ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             variable.keyword_parameters(db),
             shape,
         ));
