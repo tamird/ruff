@@ -1232,15 +1232,16 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
         }
         // A quantified body is false if no assignment to its locals or free variables can
         // satisfy it.
-        if storage
-            .node_support(self.node)
-            .is_some_and(Support::is_complete)
+        if let Some(support) = storage.node_support(self.node)
+            && support.is_complete()
         {
+            let witness_variables =
+                TypeVarSet::from_typevars(db, support.iter().map(|id| storage.typevar_data(id)));
             match self.node.is_unsatisfiable(
                 db,
                 env,
                 &mut storage,
-                inferable,
+                witness_variables,
                 self.source_order,
                 Polarity::Positive,
                 SolutionLimits::bounded(SolutionBudget::default(), budget),
@@ -3558,6 +3559,7 @@ impl NodeId {
         if removed.is_empty() || node != ALWAYS_TRUE {
             return Ok(None);
         }
+        budget.visit()?;
 
         let node = retained
             .iter()
