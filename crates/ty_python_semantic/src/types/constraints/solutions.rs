@@ -424,7 +424,6 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         polarity: Polarity,
         node: NodeId,
     ) -> ControlFlow<ProjectionError> {
-        self.validation_support = all_typevars.cloned();
         let validations = all_typevars.map(|all_typevars| {
             Validations::from_support(
                 db,
@@ -433,6 +432,15 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 self.inferable,
                 all_typevars,
                 TypeVarSet::None,
+            )
+        });
+        self.validation_support = validations.as_ref().map(|validations| {
+            Support::from_typevars(
+                validations
+                    .upper_bounds
+                    .keys()
+                    .chain(validations.constrained.keys())
+                    .map(|&typevar| storage.typevar_id(db, typevar)),
             )
         });
         let validations = validations.as_ref();
@@ -1569,8 +1577,9 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                                 bound_typevar: bound.bound_typevar,
                                 solution,
                             }),
-                            PathBoundSolution::Unsolved => {
-                                // Inference needs evidence; a proof may try the logical endpoint.
+                            PathBoundSolution::Unsolved | PathBoundSolution::Unsatisfiable => {
+                                // A lower endpoint may witness the body only under a condition
+                                // on a rigid variable. Replay tests that entire condition.
                                 // Signature and tuple packs need a witness in their own domain.
                                 has_type_endpoint(bound.bound_typevar).then(|| TypeVarSolution {
                                     bound_typevar: bound.bound_typevar,
@@ -1581,7 +1590,6 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                                     ),
                                 })
                             }
-                            PathBoundSolution::Unsatisfiable => None,
                             PathBoundSolution::BudgetExceeded { fallback: _ } => None,
                         }
                     })

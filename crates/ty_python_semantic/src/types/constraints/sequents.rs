@@ -789,8 +789,14 @@ impl<'db> AtomicConstraint<'db> {
             return;
         }
 
-        // A sequent is conditional on its premises. Keep comparisons of rigid variables
-        // in the conclusion so a scoped proof can evaluate them against its assumptions.
+        // A bound on a rigid subject is a path assumption, including bounds on an
+        // existential's private variables. Keep any conditions it implies on other rigid
+        // variables so the enclosing proof can test them against the rest of the path.
+        let inferable = if lower.typevar().is_inferable(db, map.inferable) {
+            map.inferable
+        } else {
+            TypeVarSet::All
+        };
         // TODO: Bound construction of cached solver relations during inference. Comparing
         // these bounds can expand a large diagram before the caller budgets its import.
         let when = lower
@@ -799,7 +805,7 @@ impl<'db> AtomicConstraint<'db> {
                 db,
                 env,
                 upper.bound(),
-                TypeVarSet::All,
+                inferable,
                 TypeVarEvaluation::LazyForSolver,
                 ConstraintProvenance::INFERRED,
             );
@@ -825,11 +831,16 @@ impl<'db> AtomicConstraint<'db> {
         if lower.bound().is_static_sequent_eligible(db, env)
             && upper.bound().is_static_sequent_eligible(db, env)
         {
+            let inferable = if lower.typevar().is_inferable(db, map.inferable) {
+                map.inferable
+            } else {
+                TypeVarSet::All
+            };
             let when = lower.bound().when_constraint_set_equivalent_to_owned(
                 db,
                 env,
                 upper.bound(),
-                TypeVarSet::All,
+                inferable,
             );
             let provenance = ConstraintProvenance::derived(lower.provenance(), upper.provenance());
             Self::add_constraint_set_implication(

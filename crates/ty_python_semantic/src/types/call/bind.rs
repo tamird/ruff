@@ -8384,7 +8384,8 @@ impl<'a, 'db> CallInference<'a, 'db> {
 
         // A starred parameter annotation depends on the complete argument list. Other calls
         // can share the solver result while validating each call's own arguments.
-        if generic_context.program(db) == self.env.program(db)
+        if argument_constraints.is_none()
+            && generic_context.program(db) == self.env.program(db)
             && self
                 .signature
                 .parameters()

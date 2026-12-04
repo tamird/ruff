@@ -42,13 +42,12 @@ use crate::place::{
     DefinedPlace, Definedness, LookupError, Place, PlaceAndQualifiers, TypeOrigin,
     loop_header_reachability, module_type_implicit_global_declaration,
     module_type_implicit_global_symbol, place_from_binding_declarations,
-    place_from_bindings_with_reachability_cache,
-    place_from_bindings_assuming_boolean, place_from_bindings_with_replacement,
+    place_from_bindings_assuming_boolean, place_from_bindings_with_reachability_cache,
+    place_from_bindings_with_replacement,
 };
 use crate::place_load::{
-    ConstraintKeys, ImplicitPlaceLoad, PlaceLoadMode, PlaceLoadResolver, PlaceLoadSourceKind,
-    ResolvedPlaceLoadSource,
-    PlaceLoadResolutionProcedure, PlaceLoadResolutionStep,
+    ConstraintKeys, ImplicitPlaceLoad, PlaceLoadMode, PlaceLoadResolutionProcedure,
+    PlaceLoadResolutionStep, PlaceLoadResolver, PlaceLoadSourceKind, ResolvedPlaceLoadSource,
 };
 use crate::reachability::{
     BooleanIdentity, ReachabilityEvaluationCache, evaluate_reachability_with_cache,
@@ -70,8 +69,8 @@ use crate::types::call::{
 };
 use crate::types::callable::CallableTypeKind;
 use crate::types::class::{
-    ClassLiteral, CodeGeneratorKind, FrozenDataclassDispatch, MethodDecorator,
-    StaticClassLiteral, TypedDictGetOverloads,
+    ClassLiteral, CodeGeneratorKind, FrozenDataclassDispatch, MethodDecorator, StaticClassLiteral,
+    TypedDictGetOverloads,
 };
 use crate::types::constraints::{CandidateSolutions, ConstraintSetBuilder, Solutions};
 use crate::types::context::{InferContext, InferContextResult};
@@ -159,8 +158,8 @@ use crate::types::visitor::any_over_type_expanding_aliases;
 use crate::types::visitor::{TypeKind, TypeVisitor, walk_non_atomic_type};
 use crate::types::{
     BindingContext, BoundMethodType, BoundTypeVarInstance, CallDunderError, CallableBinding,
-    CallableType, ClassType, DeclaredType, DictionaryItems, DynamicType, GeneratorTypeMode, InferenceFlags,
-    InternedConstraintSet, InternedType, IntersectionBuilder, IntersectionType,
+    CallableType, ClassType, DeclaredType, DictionaryItems, DynamicType, GeneratorTypeMode,
+    InferenceFlags, InternedConstraintSet, InternedType, IntersectionBuilder, IntersectionType,
     KnownBoundMethodType, KnownClass, KnownInstanceType, KnownUnion, LiteralValueType,
     LiteralValueTypeKind, MemberLookupPolicy, ParamSpecAttrKind, Parameter, Parameters,
     ProgramEnvironment, PropertyDeprecations, SentinelInstance, Signature, SpecialFormType,
@@ -7054,6 +7053,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 break (speculative_builder, next_argument_types);
             }
 
+            if iteration > 0 {
+                // A previous check can leave errors and substitutions on the bindings.
+                next_bindings = bindings.clone();
+            }
             let _ = next_bindings.check_types_impl(
                 db,
                 self.program_environment(),
@@ -9226,10 +9229,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return Some(Type::instance(
                 db,
                 env,
-                class
-                    .apply_specialization(db, |context_owner| {
-                        context_owner.repeat_specialization(db, context)
-                    }),
+                class.apply_specialization(db, |context_owner| {
+                    context_owner.repeat_specialization(db, context)
+                }),
             ));
         }
 
@@ -9693,10 +9695,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         if !conflicting_exact_contexts && let Some(specialization) = later_exact_context {
-            let class_type = class
-                .apply_specialization(db, |context| {
-                    context.specialize_recursive(db, specialization.into_iter().map(Some))
-                });
+            let class_type = class.apply_specialization(db, |context| {
+                context.specialize_recursive(db, specialization.into_iter().map(Some))
+            });
             return Type::from(class_type).to_instance_approximation(db, env);
         }
 
@@ -12819,11 +12820,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             | DefinitionState::Undefined
                             | DefinitionState::Deleted => ty,
                         };
-                        types.push(
-                            binding
-                                .narrowing_constraint
-                                .narrow_in_domain(db, env, binding_ty, place, self.context.body_domain),
-                        );
+                        types.push(binding.narrowing_constraint.narrow_in_domain(
+                            db,
+                            env,
+                            binding_ty,
+                            place,
+                            self.context.body_domain,
+                        ));
                     }
                     // If there are no visible bindings, the union becomes `Never`.
                     // Since an unbound binding is recorded even for an undefined place,
@@ -14847,7 +14850,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         // We never infer types for functions with an explicit return type annotation
         if SourceAnnotation::function_return(db, self.program_file(), function).is_some()
-            || db.provided_function_is_builtin(self.index.expect_single_definition(self.db(), function))
+            || db.provided_function_is_builtin(
+                self.index.expect_single_definition(self.db(), function),
+            )
         {
             return None;
         }

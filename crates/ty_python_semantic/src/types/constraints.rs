@@ -1161,11 +1161,10 @@ impl<'db, 'c> ConstraintSet<'db, 'c> {
         self
     }
 
-    /// Reduces the set of inferable typevars for this constraint set. You provide the typevars that
-    /// were inferable when this constraint set was created, and which should be abstracted away.
-    /// Those typevars will be removed from the constraint set, and the constraint set will return
-    /// true whenever there was _any_ specialization of those typevars that returned true before.
-    /// `inferable` includes all callable-local typevars that were inferable while collecting the body.
+    /// Binds `to_remove` existentially. The result holds for an assignment to the remaining
+    /// variables if some valid specialization of the bound variables satisfies the body.
+    ///
+    /// `inferable` includes all callable-local variables available while collecting the body.
     pub(crate) fn reduce_inferable(
         self,
         db: &'db dyn Db,
@@ -1445,8 +1444,7 @@ impl<'db, 'c> ConstraintSet<'db, 'c> {
             return self;
         }
 
-        // Universal and existential quantification are duals. Reusing existential abstraction
-        // also keeps this operation on its cached, single-pass implementation.
+        // Negation preserves the shared declaration domains used by existential quantification.
         self.negate(db, build)
             .reduce_inferable(db, env, build, to_remove, inferable)
             .negate(db, build)
