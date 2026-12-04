@@ -5979,8 +5979,10 @@ def require_same_either[K, V](value: Keyed[K, V] | Iterable[tuple[K, V]], values
 def bounded[T: dict[str, int]](value: T) -> None:
     reveal_type(capture(value))  # revealed: tuple[str, int]
     reveal_type(capture_either(value))  # revealed: tuple[str, int]
-    require_same_values(value, ["wrong"])  # error: [invalid-argument-type]
-    require_same_either(value, ["wrong"])  # error: [invalid-argument-type]
+    # A list literal could be inferred as list[int | str]. A prebound list[str] cannot.
+    wrong: list[str] = ["wrong"]
+    require_same_values(value, wrong)  # error: [invalid-argument-type]
+    require_same_either(value, wrong)  # error: [invalid-argument-type]
 
 def arguments[**P](callback: Callable[P, None], *args: P.args, **kwargs: P.kwargs) -> None:
     reveal_type(dict(kwargs))  # revealed: dict[str, object]
