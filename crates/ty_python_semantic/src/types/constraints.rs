@@ -2070,11 +2070,23 @@ impl<'db> ConstraintSetStorage<'db> {
                 support.insert(self.intern_typevar(db, constraint.right));
             }
             Constraint::Existential(existential) => {
-                // The body of an existential is stored in `storage`, and will have already been
-                // interned. And locals only have to be interned if they are mentioned in the body.
-                // All we have to do is update `support` to include the existential's (already
-                // calculated) support.
                 support |= self.node_support(existential.body);
+                // A local's declaration can constrain a caller even if its body never
+                // names that caller. Include those dependencies before pruning the path.
+                for local in existential.locals.iter() {
+                    let local = self.typevar_data(local);
+                    match local.typevar(db).bound_or_constraints(db, env) {
+                        Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
+                            self.intern_mentioned_typevars_in_type(db, env, bound, &mut support);
+                        }
+                        Some(TypeVarBoundOrConstraints::Constraints(bounds)) => {
+                            for &bound in bounds.elements(db) {
+                                self.intern_mentioned_typevars_in_type(db, env, bound, &mut support);
+                            }
+                        }
+                        None => {}
+                    }
+                }
             }
         }
         support
