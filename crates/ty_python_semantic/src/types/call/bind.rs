@@ -9789,8 +9789,8 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
         paramspec: BoundTypeVarInstance<'db>,
     ) -> bool {
         let db = self.db;
-        let Some(callable) = self
-            .merged_specialization()
+        let specialization = self.merged_specialization();
+        let Some(callable) = specialization
             .and_then(|specialization| specialization.get(db, paramspec))
             .and_then(|value| value.as_paramspec_value(db))
             .and_then(|value| {
@@ -9822,7 +9822,13 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
             && let [binding] = callable.overloads.as_mut_slice()
             && let Some(context) = binding.signature.generic_context
         {
-            let free = self.return_ty.free_typevars(db, self.env).0;
+            // The ordinary call result projects out the captured binders. Keep them
+            // until this sub-call has checked the forwarded arguments.
+            let return_ty = self
+                .signature
+                .return_ty
+                .apply_optional_specialization(db, specialization);
+            let free = return_ty.free_typevars(db, self.env).0;
             if context.variables(db).any(|var| var.is_inferable(db, free))
                 // An indeterminate unpack may change which argument binds to a parameter.
                 && sub_arguments.iter().all(|arg| match arg {
@@ -9839,7 +9845,7 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
                         || var.typevar(db).bound_or_constraints(db, self.env).is_some()
                 })
             {
-                binding.set_return_type(self.return_ty);
+                binding.set_return_type(return_ty);
                 free_in_result = Some(free);
             }
         }
