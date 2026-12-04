@@ -2298,7 +2298,20 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 subject.is_same_typevar_as(db, bound_typevar).then_some(ty)
             });
             // Prefer the combined lower bound when both ends of the range are possible solutions.
-            for ty in evidence.evidence_lower.into_iter().chain(bounds) {
+            // A constrained caller variable in a lower intersection can witness that entire
+            // lower bound. The remaining bounds still have to accept the same witness.
+            let conjuncts = evidence.evidence_lower.into_iter().flat_map(|lower| {
+                lower
+                    .as_intersection()
+                    .into_iter()
+                    .flat_map(|intersection| intersection.iter_positive(db))
+            });
+            for ty in evidence
+                .evidence_lower
+                .into_iter()
+                .chain(bounds)
+                .chain(conjuncts)
+            {
                 if is_witness(ty) && !witnesses.contains(&ty) {
                     witnesses.push(ty);
                 }

@@ -22,9 +22,9 @@ use crate::{
     lint::{LintId, LintMetadata},
     place::{DefinedPlace, Place, PlaceAndQualifiers, TypeOrigin},
     types::{
-        ClassBase, ClassLiteral, ClassType, IntersectionType, KnownClass, MemberLookupPolicy,
-        Parameter, Parameters, Signature, StaticClassLiteral, Type, TypeContext, TypeQualifiers,
-        UnionType,
+        ApplySpecialization, ClassBase, ClassLiteral, ClassType, IntersectionType, KnownClass,
+        MemberLookupPolicy, Parameter, Parameters, Signature, StaticClassLiteral, Type,
+        TypeContext, TypeMapping, TypeQualifiers, TypeVarVariance, UnionType,
         call::CallArguments,
         class::{CodeGeneratorKind, FieldKind, MethodDecorator},
         constraints::ConstraintSetBuilder,
@@ -40,11 +40,13 @@ use crate::{
         },
         enums::{EnumMetadata, enum_metadata, is_enum_class_by_inheritance},
         function::{FunctionDecorators, FunctionType, KnownFunction, OverloadLiteral},
+        generics::Specialization,
         list_members::{
             Member, MemberWithDefinition, all_end_of_scope_members, extract_underlying_functions,
         },
         signatures::CallableSignature,
         tuple::Tuple,
+        typevar::TypeVarDomain,
     },
 };
 use ty_python_core::{
@@ -1740,14 +1742,36 @@ fn method_override_types<'db>(
 
             // Both signatures describe calls on the subclass. In particular, inherited `Self`
             // annotations refer to the subclass even when the receiver is implicitly annotated.
-            (
-                subclass_method
-                    .callables_with_receiver(db, env, receiver, typing_self_type)?
-                    .to_type(db, env),
-                superclass_method
-                    .callables_with_receiver(db, env, receiver, typing_self_type)?
-                    .to_type(db, env),
-            )
+            let subclass_type = subclass_method
+                .callables_with_receiver(db, env, receiver, typing_self_type)?
+                .to_type(db, env);
+            let superclass_type = superclass_method
+                .callables_with_receiver(db, env, receiver, typing_self_type)?
+                .to_type(db, env);
+
+            let restrict = || {
+                let [signature] = superclass_signature.overloads.as_slice() else {
+                    return None;
+                };
+                receiver_domain_specialization(
+                    db,
+                    env,
+                    subclass_method.self_instance(db),
+                    explicit_receiver?,
+                    signature,
+                )
+            };
+            if let Some(specialization) = restrict() {
+                let mapping = TypeMapping::ApplySpecialization(
+                    ApplySpecialization::specialization(specialization),
+                );
+                let apply = |ty: Type<'db>| {
+                    ty.apply_type_mapping(db, env, &mapping, TypeContext::default())
+                };
+                (apply(subclass_type), apply(superclass_type))
+            } else {
+                (subclass_type, superclass_type)
+            }
         }
         _ => (subclass_type, superclass_type),
     };
@@ -1757,6 +1781,80 @@ fn method_override_types<'db>(
         .map(|callable| callable.into_regular(db));
 
     Some((subclass_type, superclass_callable.to_type(db, env)))
+}
+
+/// Carries the base method's receiver restriction into the subclass's parameter and return types.
+/// For `Child[K] <: Base[T]`, an invariant argument requires `K = T`, while a covariant one
+/// permits any `K` below `T`. The receiver intersection alone does not express either relation
+/// in the bound signatures.
+fn receiver_domain_specialization<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    subclass: Type<'db>,
+    annotated_receiver: Type<'db>,
+    signature: &Signature<'db>,
+) -> Option<Specialization<'db>> {
+    let method_variables = signature.generic_context?.inferable_typevars(db);
+    let annotation = annotated_receiver
+        .as_nominal_instance()?
+        .class(db, env)
+        .into_generic_alias()?;
+    let child = subclass.as_nominal_instance()?.class(db, env);
+    let child_context = child
+        .into_generic_alias()?
+        .specialization(db)
+        .generic_context(db);
+    let base = child
+        .iter_mro(db)
+        .filter_map(ClassBase::into_class)
+        .find(|base| base.class_literal(db) == annotation.origin(db).into())?
+        .into_generic_alias()?;
+    let expected = annotation.specialization(db);
+    let actual = base.specialization(db);
+    let mut replacements = FxHashMap::default();
+    for ((expected, actual), parameter) in expected
+        .types(db)
+        .iter()
+        .copied()
+        .zip(actual.types(db).iter().copied())
+        .zip(expected.generic_context(db).variables(db))
+    {
+        let (Some(from), Some(to)) = (actual.as_typevar(), expected.as_typevar()) else {
+            continue;
+        };
+        if from.domain(db) != TypeVarDomain::Type
+            || to.domain(db) != TypeVarDomain::Type
+            || !child_context.variables(db).any(|var| var == from)
+            || !to.is_inferable(db, method_variables)
+            || from.typevar(db).bound_or_constraints(db, env).is_some()
+            || to.typevar(db).bound_or_constraints(db, env).is_none()
+        {
+            continue;
+        }
+        let restricted = match parameter.variance(db) {
+            TypeVarVariance::Invariant => expected,
+            TypeVarVariance::Covariant => {
+                IntersectionType::from_elements(db, env, [actual, expected])
+            }
+            TypeVarVariance::Contravariant | TypeVarVariance::Bivariant => continue,
+        };
+        if replacements.insert(from, restricted).is_some() {
+            return None;
+        }
+    }
+    if replacements.is_empty() {
+        return None;
+    }
+    let types = child_context
+        .variables(db)
+        .map(|var| {
+            replacements
+                .get(&var)
+                .copied()
+                .unwrap_or(Type::TypeVar(var))
+        })
+        .collect::<Vec<_>>();
+    Some(child_context.specialize(db, types))
 }
 
 /// Whether an attribute declaration is a class variable or an instance variable.
