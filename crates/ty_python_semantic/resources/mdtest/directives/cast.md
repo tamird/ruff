@@ -171,7 +171,9 @@ empty: Item = cast(Item, {})  # no redundant-cast diagnostic
 partial: Item = cast(Item, {"name": "foo"})  # no redundant-cast diagnostic
 extra: Item = cast(Item, {"name": "foo", "count": 1, "extra": True})  # no redundant-cast diagnostic
 incompatible: Item = cast(Item, {"name": "foo", "count": "one"})  # no redundant-cast diagnostic
-unpacked: Item = cast(Item, {**{"name": "foo", "count": 1}})  # no redundant-cast diagnostic
+
+# The fresh copy contains both required keys and can be inferred as Item.
+unpacked: Item = cast(Item, {**{"name": "foo", "count": 1}})  # error: [redundant-cast]
 
 def accept_item(item: Item) -> None: ...
 
