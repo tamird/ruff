@@ -26,7 +26,7 @@ use crate::types::constraints::{
     SolutionLimits, SolutionValidity, SolutionViolation, SolutionViolationKind, SourceOrderId,
     TypeVarId, TypeVarSolution, continue_if_ok,
 };
-use crate::types::typevar::{TypeVarBoundOrConstraints, TypeVarConstraints, TypeVarSet};
+use crate::types::typevar::{TypeVarBoundOrConstraints, TypeVarConstraints, TypeVarDomain, TypeVarSet};
 use crate::types::visitor::any_over_type_expanding_aliases;
 use crate::types::{BoundTypeVarIdentity, BoundTypeVarInstance, Type, UnionType, any_over_type};
 use crate::{Db, FxIndexMap, FxIndexSet, ProgramEnvironment};
@@ -1560,9 +1560,8 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         // These are sufficient conditions for whole witnesses, not independent local bounds.
         // Their union may cover the outer path even when no single witness covers it alone.
         let mut covered = ALWAYS_FALSE;
-        let has_type_endpoint = |variable: BoundTypeVarInstance<'db>| {
-            !variable.is_paramspec(db) && !variable.is_typevartuple(db)
-        };
+        let has_type_endpoint =
+            |variable: BoundTypeVarInstance<'db>| variable.domain(db) == TypeVarDomain::Type;
         for (candidate, locals, (node, source_order)) in witnesses {
             // Reuse normal bound selection and specialization in the same arenas. A witness
             // can mention rigid outer variables, but only scoped locals may be substituted.
