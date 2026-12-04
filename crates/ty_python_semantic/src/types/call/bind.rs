@@ -11459,12 +11459,17 @@ impl<'db> Binding<'db> {
                 _ => specialize(parameter_type),
             };
 
-            // Until an argument supplies a specialization, the declared bound can guide its
-            // inference. Keep any more specific context supplied by the other arguments.
-            if parameter_type == Type::Dynamic(DynamicType::UnspecializedTypeVar)
+            let unresolved = parameter_type == Type::Dynamic(DynamicType::UnspecializedTypeVar);
+            let inferred = tcx_kind == TypeContextKind::Inferred
+                && specialization == ordinary_context.specialization;
+            if (unresolved || inferred)
                 && let Some(typevar) = original_parameter_type.as_typevar()
                 && let Some(bound) = typevar.typevar(db).upper_bound(db, env)
+                && (unresolved || parameter_type == bound)
             {
+                // Keep the upper bound as a validity check when the next pass has only inferred
+                // the same type. Treating it as a preference can overwrite evidence such as Any
+                // in a nested call.
                 parameter_type = bound;
                 tcx_kind = TypeContextKind::Validity;
             }
