@@ -5168,6 +5168,44 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             }
         }
 
+        // A comparison constrains the value that was read. In `type(x) == (x := C)` the
+        // branch sees a later binding of x. Collect assignments once for the whole chain.
+        let last_assignments = LazyCell::new(|| {
+            let mut ends = FxHashMap::default();
+            for operand in operands {
+                any_over_expr(operand, |expr| {
+                    if let ast::Expr::Named(named) = expr
+                        && let Some(name) = named.target.as_name_expr()
+                    {
+                        // A comprehension forwards the assignment to its enclosing scope.
+                        // A nested lambda body binds its own local name.
+                        let scope = expression.scope(db);
+                        let index = semantic_index(db, scope.program_file(db));
+                        if let Some(inner) = index.try_expression_scope_id(expr)
+                            && index
+                                .ancestor_scopes(inner)
+                                .take_while(|(id, _)| *id != scope.file_scope_id(db))
+                                .any(|(_, inner)| inner.kind() == ScopeKind::Lambda)
+                        {
+                            return false;
+                        }
+                        let end = ends.entry(name.id.clone()).or_default();
+                        *end = std::cmp::max(*end, named.end());
+                    }
+                    false
+                });
+            }
+            ends
+        });
+        let rebound_after = |target: &ast::Expr| {
+            !last_assignments.is_empty()
+                && any_over_expr(target, |part| {
+                    part.as_name_expr()
+                        .and_then(|name| last_assignments.get(&name.id))
+                        .is_some_and(|end| *end > target.end())
+                })
+        };
+
         // Narrow tagged unions of `TypedDict`s with `Literal` keys, for example:
         //
         //     class Foo(TypedDict):
@@ -5256,6 +5294,10 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                     }
                 };
 
+                if rebound_after(lookup) {
+                    continue;
+                }
+
                 if let ast::Expr::Subscript(subscript) = lookup {
                     let value_type = lookup_inference.expression_type(&*subscript.value);
                     let slice_type = lookup_inference.expression_type(&*subscript.slice);
@@ -5284,9 +5326,6 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                     continue;
                 }
 
-                let rebound = other
-                    .as_named_expr()
-                    .and_then(|named| PlaceExpr::try_from_expr(&named.target));
                 let attribute_constraints = match lookup {
                     ast::Expr::Attribute(attribute) => self.narrow_nominal_attribute(
                         lookup_inference,
@@ -5294,7 +5333,6 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                         inference.expression_type(other),
                         *operator,
                         is_positive,
-                        rebound.as_ref(),
                     ),
                     ast::Expr::Call(call) => self.narrow_getattr_comparison(
                         lookup_inference,
@@ -5302,7 +5340,6 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                         inference.expression_type(other),
                         *operator,
                         is_positive,
-                        rebound.as_ref(),
                     ),
                     _ => None,
                 };
@@ -5418,67 +5455,6 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             }
         };
         let mut last_rhs_ty: Option<Type> = None;
-
-        // A comparison constrains the value that was read. In `type(x) == (x := C)` the
-        // branch sees a later binding of x. Collect assignments once for the whole chain.
-        let last_assignments = LazyCell::new(|| {
-            let mut ends = FxHashMap::default();
-            for operand in operands {
-                any_over_expr(operand, |expr| {
-                    if let ast::Expr::Named(named) = expr
-                        && let Some(name) = named.target.as_name_expr()
-                    {
-                        // A comprehension forwards the assignment to its enclosing scope.
-                        // A nested lambda body binds its own local name.
-                        let scope = expression.scope(db);
-                        let index = semantic_index(db, scope.program_file(db));
-                        if let Some(inner) = index.try_expression_scope_id(expr)
-                            && index
-                                .ancestor_scopes(inner)
-                                .take_while(|(id, _)| *id != scope.file_scope_id(db))
-                                .any(|(_, inner)| inner.kind() == ScopeKind::Lambda)
-                        {
-                            return false;
-                        }
-                        let end = ends.entry(name.id.clone()).or_default();
-                        *end = std::cmp::max(*end, named.end());
-                    }
-                    false
-                });
-            }
-            ends
-        });
-        let rebound_after = |target: &ast::Expr| {
-            !last_assignments.is_empty()
-                && any_over_expr(target, |part| {
-                    part.as_name_expr()
-                        .and_then(|name| last_assignments.get(&name.id))
-                        .is_some_and(|end| *end > target.end())
-                })
-        };
-
-        if let Some((
-            left,
-            operator @ (ast::CmpOp::Eq | ast::CmpOp::NotEq | ast::CmpOp::Is | ast::CmpOp::IsNot),
-            right,
-        )) = expr_compare.as_single()
-        {
-            for (expr, other) in [(left, right), (right, left)] {
-                if let ast::Expr::Attribute(attribute) = expr
-                    && let Some(attribute_constraints) = self.narrow_nominal_attribute(
-                        inference,
-                        attribute,
-                        inference.expression_type(other),
-                        *operator,
-                        is_positive,
-                        None,
-                    )
-                    && !rebound_after(&attribute.value)
-                {
-                    merge_constraints_and(&mut constraints, attribute_constraints);
-                }
-            }
-        }
 
         for (left, op, right) in expr_compare.iter() {
             let lhs_ty = last_rhs_ty.unwrap_or_else(|| expression_type(left, &self.env));
@@ -6284,7 +6260,6 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                 value_ty,
                 ast::CmpOp::Eq,
                 is_positive,
-                None,
             ) {
                 merge_constraints_and(&mut constraints, attribute_constraints);
             }
@@ -6681,9 +6656,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         rhs_type: Type<'db>,
         operator: ast::CmpOp,
         is_positive: bool,
-        rebound: Option<&PlaceExpr>,
     ) -> Option<NarrowingConstraints<'db>> {
-        self.narrow_attribute_path(inference, attribute, rebound, |attribute_type| {
+        self.narrow_attribute_path(inference, attribute, |attribute_type| {
             self.attribute_comparison_may_match(attribute_type, rhs_type, operator, is_positive)
         })
     }
@@ -6695,7 +6669,6 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         rhs_type: Type<'db>,
         operator: ast::CmpOp,
         is_positive: bool,
-        rebound: Option<&PlaceExpr>,
     ) -> Option<NarrowingConstraints<'db>> {
         let db = self.db;
         let Type::FunctionLiteral(function) = inference.expression_type(&*call.func) else {
@@ -6723,7 +6696,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         let default = default.map(|default| inference.expression_type(default));
         let policy = MemberLookupPolicy::RUNTIME_ATTRIBUTE
             | MemberLookupPolicy::PRESERVE_MISSING_ALTERNATIVES;
-        self.narrow_receiver_path(inference, receiver, rebound, |receiver| {
+        self.narrow_receiver_path(inference, receiver, |receiver| {
             let member = receiver
                 .member_lookup_with_policy_and_receiver(db, &self.env, name, policy, None)
                 .ok()?;
@@ -6749,10 +6722,9 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         &self,
         inference: &ExpressionInference<'db>,
         attribute: &ast::ExprAttribute,
-        rebound: Option<&PlaceExpr>,
         may_match: impl Fn(Type<'db>) -> bool,
     ) -> Option<NarrowingConstraints<'db>> {
-        self.narrow_receiver_path(inference, &attribute.value, rebound, |receiver| {
+        self.narrow_receiver_path(inference, &attribute.value, |receiver| {
             let Place::Defined(member) = receiver
                 .resolve_type_alias(self.db)
                 .member(self.db, &self.env, attribute.attr.as_str())
@@ -6768,24 +6740,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         &self,
         inference: &ExpressionInference<'db>,
         receiver: &ast::Expr,
-        rebound: Option<&PlaceExpr>,
         may_match: impl Fn(Type<'db>) -> Option<bool>,
     ) -> Option<NarrowingConstraints<'db>> {
-        // A comparison can rebind an ancestor after reading the tag. The tag then
-        // describes the old object, not any of the continuing attribute places.
-        if let Some(rebound) = rebound {
-            let mut ancestor = receiver;
-            loop {
-                if PlaceExpr::try_from_expr(ancestor).as_ref() == Some(rebound) {
-                    return None;
-                }
-                let ast::Expr::Attribute(parent) = ancestor else {
-                    break;
-                };
-                ancestor = &parent.value;
-            }
-        }
-
         let db = self.db;
         let mut constraints = NarrowingConstraints::default();
         let mut reversed_path = SmallVec::<[&str; 4]>::new();
