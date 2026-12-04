@@ -98,7 +98,7 @@ use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::iter;
 use std::marker::PhantomData;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, LazyLock};
 
 use ruff_index::{Idx, IndexVec, newtype_index};
@@ -1266,13 +1266,13 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
     }
 
     /// Applies a type mapping to every constraint in this constraint set.
-    pub(crate) fn apply_type_mapping_impl(
+    fn apply_type_mapping_impl(
         self,
         db: &'db dyn Db,
         type_mapping: &TypeMapping<'_, 'db>,
         tcx: TypeContext<'db>,
         visitor: &ApplyTypeMappingVisitor<'_, 'db>,
-    ) -> Self {
+    ) -> ConstraintSet<'db, 'c> {
         fn rebuild_node(
             storage: &mut ConstraintSetStorage<'_>,
             old_node: NodeId,
@@ -1306,7 +1306,9 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
                 mapped_constraints,
                 mapped_nodes,
             );
-            let mapped = condition.ite_uncertain(storage, if_true, if_uncertain, if_false);
+            let mapped = condition
+                .ite_uncertain(storage, if_true, if_uncertain, if_false, &ConstructionBudget::Unlimited)
+                .expect("unlimited construction");
             mapped_nodes.insert(old_node, mapped);
             mapped
         }
@@ -1339,7 +1341,7 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
                     },
                 )
             });
-        Self::from_node(
+        ConstraintSet::from_node(
             self.builder,
             rebuild_node(
                 &mut storage,
@@ -1364,6 +1366,19 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
 }
 
 impl<'db, 'c> ConstraintSet<'db, 'c> {
+    pub(crate) fn apply_type_mapping_impl(
+        self,
+        db: &'db dyn Db,
+        type_mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> Self {
+        match self {
+            Self::Valid(diagram) => diagram.apply_type_mapping_impl(db, type_mapping, tcx, visitor),
+            Self::BudgetExceeded => self,
+        }
+    }
+
     /// Universally abstracts constraints involving the given type variables from this TDD.
     ///
     /// This is the Boolean dual of [`Self::reduce_inferable`]. Each quantified variable ranges
@@ -1906,6 +1921,7 @@ impl<'db> ConstraintSetStorage<'db> {
                 TypeContext::default(),
                 &ApplyTypeMappingVisitor::new(env),
             );
+        let mapped = mapped.diagram().expect("unlimited construction");
         let body = mapped.node;
         let source_order = mapped.source_order;
         *self = builder.storage.into_inner();
@@ -4233,7 +4249,7 @@ impl<'db> CandidateTypeVarSolver<'db> {
         // Preserve an equality to a caller variable only when both original evidence
         // directions name that variable. Validity-derived bounds cannot establish it.
         let family_equivalence = if bound_typevar.typevar(db).is_constrained(db) {
-            let mut lower = iter_lower_bounds(EvidenceSource::All, false);
+            let mut lower = lower.iter_evidence_without_validity();
             lower.next().and_then(Type::as_typevar).filter(|&peer| {
                 if !lower.all(|ty| ty == Type::TypeVar(peer)) {
                     return false;
@@ -4247,14 +4263,7 @@ impl<'db> CandidateTypeVarSolver<'db> {
             None
         };
 
-        let union_lower_bounds = |source, include_validity| {
-            let bounds: FxIndexSet<_> = iter_lower_bounds(source, include_validity).collect();
-            (!bounds.is_empty()).then(|| UnionType::from_elements(db, env, bounds))
-        };
-
-        // Exclude bounds derived using validity constraints from the declared candidate, so as to
-        // prefer the declared type as written by the caller.
-        let evidence_lower = union_lower_bounds(EvidenceSource::All, true);
+        let evidence_lower = lower.evidence(db, env, EvidenceSource::All);
         let (inferred_lower, declared_lower) = if has_declared_lower_evidence {
             (
                 lower.evidence(db, env, EvidenceSource::Inferred),
@@ -4858,14 +4867,16 @@ impl<'db> CandidateResidual<'db> {
         }
         // Family inference may retain a symbolic witness without choosing one declared
         // constraint. Its complete domain must survive substitution of that witness.
+        let diagram = set.diagram()?;
+        let build = diagram.builder.unlimited();
         let (domain, source_order) = {
-            let mut storage = set.builder.storage.borrow_mut();
+            let mut storage = diagram.builder.storage.borrow_mut();
             let support = Support::from_typevar_set(db, &mut storage, locals);
             Validations::from_locals(db, env, &mut storage, &support)
-                .as_constraint_set(&mut storage)
+                .as_constraint_set(&mut storage, build.budget)?
         };
-        let set = set.and(db, set.builder, || {
-            ConstraintSet::from_node(set.builder, domain, source_order)
+        let set = set.and(db, build, || {
+            ConstraintSet::from_node(diagram.builder, domain, source_order)
         });
         let replay = Self::specialize(db, env, set, &bindings);
         let storage = set.builder.storage.borrow();
@@ -4929,20 +4940,20 @@ impl<'db> CandidateResidual<'db> {
         replay: ConstraintSet<'db, '_>,
         limits: &mut SolutionLimits<'_>,
     ) -> ControlFlow<ProjectionError, bool> {
+        let replay = continue_if_ok(replay.diagram())?;
         let mut storage = replay.builder.storage.borrow_mut();
         let orders = storage.calculate_source_orders(replay.source_order);
-        let mut path = replay
-            .node
-            .path_assignments(db, env, &mut storage, replay.source_order);
-        let mut walker = SolutionWalker::new(
+        let (walker, mut path) = SolutionWalker::for_node(
             db,
+            env,
             &mut storage,
             orders,
             TypeVarSet::None,
-            limits,
+            *limits,
             (replay.node, replay.source_order),
-        )
-        .with_unspecialized_type_var_policy(self.unspecialized_type_var_policy);
+        );
+        let mut walker =
+            walker.with_unspecialized_type_var_policy(self.unspecialized_type_var_policy);
         let outcome = walker.node_is_satisfiable_on_path(
             db,
             env,
@@ -4951,7 +4962,9 @@ impl<'db> CandidateResidual<'db> {
             Polarity::Negative,
             replay.node,
             None,
-        )?;
+        );
+        *limits = walker.limits();
+        let outcome = outcome?;
         ControlFlow::Continue(outcome == Satisfiability::Unsatisfiable)
     }
 
@@ -4997,12 +5010,17 @@ impl<'db> CandidateResidual<'db> {
             .collect();
         let has_locals = locals.iter(db).next().is_some();
         relation.query(|builder, when| {
+            let build = builder.with_budget(limits.construction);
+            let when_diagram = continue_if_ok(when.diagram())?;
             let ambient = {
                 let mut storage = builder.storage.borrow_mut();
-                let support = Support::free_variables(db, env, &mut storage, when.node, limits)?;
-                let (node, source_order) =
-                    Validations::from_support(db, env, &mut storage, &support, joint_inferable)
-                        .as_constraint_set(&mut storage);
+                let support = Support::free_variables(db, env, &mut storage, when_diagram.node, limits)?;
+                let validations = Validations::from_support(
+                    db, env, &mut storage, joint_inferable, &support, TypeVarSet::None,
+                );
+                let (node, source_order) = continue_if_ok(
+                    validations.as_constraint_set(&mut storage, build.budget),
+                )?;
                 ConstraintSet::from_node(builder, node, source_order)
             };
             // Closed caller outputs need existence of local witnesses, rather than inferred
@@ -5016,8 +5034,8 @@ impl<'db> CandidateResidual<'db> {
                             .any(|binding| binding.bound_typevar.is_same_typevar_as(db, variable))
                 })
             {
-                let quantified = when.reduce_inferable(db, env, builder, *locals);
-                let replay = ambient.implies(db, builder, || quantified);
+                let quantified = when.reduce_inferable(db, env, build, *locals, joint_inferable);
+                let replay = ambient.implies(db, build, || quantified);
                 let replay = if let Some(context) = GenericContext::try_from_typevar_instances(
                     db,
                     env,
@@ -5064,21 +5082,15 @@ impl<'db> CandidateResidual<'db> {
                     }),
                 );
                 let fixed_relation = Self::specialize(db, env, when, fixed);
-                let candidates = {
-                    let mut storage = builder.storage.borrow_mut();
-                    CandidateSolutions::compute_with_limits(
-                        db,
-                        env,
-                        &mut storage,
-                        fixed_relation.node,
-                        remaining,
-                        fixed_relation.source_order,
-                        &mut *limits,
-                        *unspecialized_type_var_policy,
-                        CandidateSearch::All(ReportDiagnostics::No),
-                    )
-                };
-                let candidates = candidates?;
+                let candidates = continue_if_ok(CandidateSolutions::compute_with_limits(
+                    db,
+                    env,
+                    fixed_relation,
+                    remaining,
+                    limits,
+                    *unspecialized_type_var_policy,
+                    CandidateSearch::All(ReportDiagnostics::No),
+                ))?;
                 let (candidate_inferable, candidates) = match candidates {
                     CandidateSolutions::Unsatisfiable => {
                         if fixed.is_empty() {
@@ -5150,7 +5162,7 @@ impl<'db> CandidateResidual<'db> {
                         Err(_) => break 'attempts,
                     };
                     let ambient = Self::specialize(db, env, ambient, &bindings);
-                    let replay = ambient.implies(db, builder, || replay);
+                    let replay = ambient.implies(db, build, || replay);
                     if !self.replay_holds(db, env, replay, limits)? {
                         continue;
                     }

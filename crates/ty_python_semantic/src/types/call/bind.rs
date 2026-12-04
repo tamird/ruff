@@ -39,7 +39,7 @@ use crate::place::{DefinedPlace, Definedness, Place, PlaceAndQualifiers};
 use crate::provided::{ProvidedGetattrPresence, ProvidedGetattrResult};
 use crate::subscript::PyIndex;
 use crate::types::DictionaryItemKind;
-use crate::types::ProgramEnvironment;
+use crate::types::{ProgramEnvironment, TypePair};
 use crate::types::call::arguments::{
     CallArgument, CallArgumentExpansions, Expansion, KeywordArgument, VariadicArgument,
 };
@@ -8803,7 +8803,10 @@ impl<'a, 'db> CallInference<'a, 'db> {
         } else {
             let inference = builder.build_inference_with(report_diagnostics, |_, bounds| {
                 bounds.map(|bounds| {
-                    self.solve_typevar(
+                    Self::solve_typevar(
+                        self.db,
+                        self.env,
+                        self.return_ty,
                         constraints,
                         bounds,
                         self.call_expression_tcx.should_prefer_expected_type(),
@@ -8813,7 +8816,7 @@ impl<'a, 'db> CallInference<'a, 'db> {
             if let Some(cache) = solution_cache
                 && let Some(key) = key
             {
-                let complete = match inference.solutions(db) {
+                let complete = match inference.solutions(self.db) {
                     TypeVarInferenceSolutions::Single => true,
                     TypeVarInferenceSolutions::Alternatives(alternatives) => {
                         !alternatives.is_empty()
@@ -8830,17 +8833,18 @@ impl<'a, 'db> CallInference<'a, 'db> {
         let (return_ty, arguments_validated) =
             self.select_return_type(inference, allow_deferred_return);
 
-        // Retry if the selected return is incompatible with the declared type. For an unchecked
-        // merge, use the return type that supplied the declared constraints.
-        if let Some((contextual_return_ty, tcx)) = return_context {
-            let selected = if arguments_validated || contextual_return_ty == self.return_ty {
-                return_ty
-            } else {
-                contextual_return_ty.apply_specialization(db, inference.merged_specialization(db))
-            };
-            if !selected.is_assignable_to(db, self.env, tcx) {
-                return Err(Vec::new());
-            }
+        if matches_return_context(
+            self.db,
+            self.env,
+            inference,
+            self.return_ty,
+            return_ty,
+            arguments_validated,
+            return_context,
+        ) {
+            Ok((inference, return_ty, arguments_validated))
+        } else {
+            Err(Vec::new())
         }
     }
 

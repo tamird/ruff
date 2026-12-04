@@ -2038,7 +2038,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         let mut upper_bounds = Vec::new();
         let mut current = self.original_node;
         loop {
-            self.limits.visit_node().map_break(Break::Limits)?;
+            self.limits.visit_node().continue_ok()?;
             let interior = match current.node() {
                 Node::AlwaysTrue => break,
                 Node::AlwaysFalse => {
@@ -2700,7 +2700,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
     /// own right, since there are many other methods that assume that a path to `true` terminal
     /// indicates satisfiability.
     #[expect(clippy::too_many_arguments)]
-    fn pending_candidate_solution(
+    fn pending_candidate_solution<B: From<ProjectionError>>(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,

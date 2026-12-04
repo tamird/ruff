@@ -595,12 +595,7 @@ impl<'db> NominalInstanceType<'db> {
                 Some(Self(NominalInstanceInner::NonTuple(
                     class
                         .try_with_class_and_mapped_fields(db, transformed, |ty| {
-                            let ty = ty.recursive_type_normalized_impl(db, env, div, true);
-                            if nested {
-                                ty.ok_or(())
-                            } else {
-                                Ok(ty.unwrap_or(div))
-                            }
+                            normalizer.normalize_argument(db, ty, nested).ok_or(())
                         })
                         .ok()?,
                 )))

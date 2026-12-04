@@ -26,7 +26,7 @@ use crate::types::typed_dict::TypedDictType;
 use crate::types::typevar::{BoundTypeVarInstance, TypeVarDomain};
 use crate::types::visitor::any_over_type_expanding_aliases;
 use crate::types::{
-    ApplyTypeMappingVisitor, BoundTypeVarInstance, CallableType, ClassBase, ClassLiteral,
+    ApplyTypeMappingVisitor, CallableType, ClassBase, ClassLiteral,
     ClassType, CycleDetector, IntersectionType, KnownBoundMethodType, KnownClass,
     KnownInstanceType, LiteralValueTypeKind, MaterializationKind, MemberLookupPolicy,
     PropertyInstanceType, ProtocolInstanceType, SubclassOfInner, SubclassOfType,

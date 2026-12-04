@@ -23,7 +23,7 @@ use crate::types::typed_dict::{
 };
 use crate::types::{
     BoundMethodType, BoundTypeVarInstance, CallArguments, CallableType, ClassBase, ClassLiteral, ClassType,
-    IntersectionBuilder, KnownClass, MemberLookupPolicy, RecursivelyDefined, SelfTypeVarOrigin, StringLiteralType,
+    IntersectionBuilder, KnownClass, MemberLookupPolicy, SelfTypeVarOrigin, StringLiteralType,
     Type, TypeContext, TypeMapping, TypeVarVariance, TypedDictType, TypingModule, UnionType,
     determine_self_class,
 };
