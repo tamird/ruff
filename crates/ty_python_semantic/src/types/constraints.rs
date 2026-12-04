@@ -5303,10 +5303,25 @@ impl<'db> CandidateResidual<'db> {
                 ))?;
                 let (candidate_inferable, candidates) = match candidates {
                     CandidateSolutions::Unsatisfiable => {
-                        if fixed.is_empty() {
+                        if !fixed.is_empty() {
+                            continue;
+                        }
+                        // Joint inference holds caller variables fixed. Only discard the
+                        // path if its bounds are impossible even when those variables vary.
+                        let diagram = continue_if_ok(fixed_relation.diagram())?;
+                        let impossible = continue_if_ok(diagram.node.is_unsatisfiable_with_limits(
+                            db,
+                            env,
+                            &mut diagram.builder.storage.borrow_mut(),
+                            TypeVarSet::All,
+                            diagram.source_order,
+                            Polarity::Positive,
+                            limits,
+                        ))?;
+                        if impossible {
                             return ControlFlow::Continue(None);
                         }
-                        continue;
+                        break;
                     }
                     CandidateSolutions::Unconstrained => continue,
                     CandidateSolutions::Constrained {
