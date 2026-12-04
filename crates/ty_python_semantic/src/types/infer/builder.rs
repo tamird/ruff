@@ -7076,7 +7076,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
 
             // Collect the argument constraints based on the newly inferred types.
-            let mut next_arguments_tcx = self.collect_call_arguments_type_context(
+            let mut next_arguments_tcx = speculative_builder.collect_call_arguments_type_context(
                 ast_arguments.clone(),
                 collection_arguments,
                 &next_argument_types,
@@ -7125,7 +7125,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             })
             .collect();
         let (converged_builder, converged_argument_types) = if !final_arguments.is_empty() {
-            let mut arguments_tcx = self.collect_call_arguments_type_context(
+            let mut arguments_tcx = converged_builder.collect_call_arguments_type_context(
                 ast_arguments.clone(),
                 collection_arguments,
                 &converged_argument_types,
@@ -7183,7 +7183,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // types against the final set of matching overloads, such that only the relevant diagnostics
         // and inferred types are preserved.
         if requires_overload_evaluation {
-            let arguments_tcx = self.collect_call_arguments_type_context(
+            let arguments_tcx = converged_builder.collect_call_arguments_type_context(
                 ast_arguments.clone(),
                 collection_arguments,
                 &converged_argument_types,
@@ -7287,6 +7287,22 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     CheckTypesMode::Provisional
                 };
                 let empty_collection = Self::empty_collection_context_class(argument.value());
+                // Empty builtin allocations, like displays, can adopt a sibling's element type.
+                // Confirm the callee from the previous inference pass before using that context.
+                let fresh_collection = match argument.value() {
+                    ast::Expr::List(_)
+                    | ast::Expr::Dict(_)
+                    | ast::Expr::Set(_)
+                    | ast::Expr::ListComp(_)
+                    | ast::Expr::DictComp(_)
+                    | ast::Expr::SetComp(_) => true,
+                    ast::Expr::Call(call) => empty_collection_constructor(call).is_some_and(|known| {
+                        self.try_expression_type(&call.func)
+                            .and_then(Type::as_class_literal)
+                            .is_some_and(|class| class.is_known(db, known))
+                    }),
+                    _ => false,
+                };
                 let contexts = overloads_with_binding
                     .iter()
                     .map(|(overload, binding, cache)| {
@@ -7315,17 +7331,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         {
                             return Some(context);
                         }
-                        // Fresh displays can take a sibling's element type. A stored collection
-                        // already has its own element type, which this context must not narrow.
-                        if matches!(
-                            argument.value(),
-                            ast::Expr::List(_)
-                                | ast::Expr::Dict(_)
-                                | ast::Expr::Set(_)
-                                | ast::Expr::ListComp(_)
-                                | ast::Expr::DictComp(_)
-                                | ast::Expr::SetComp(_)
-                        ) && let Some(context) = overload.fresh_collection_argument_context(
+                        if fresh_collection
+                            && let Some(context) = overload.fresh_collection_argument_context(
                             db,
                             env,
                             constraints,
