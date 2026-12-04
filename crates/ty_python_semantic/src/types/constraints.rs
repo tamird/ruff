@@ -116,8 +116,8 @@ use crate::types::constraints::support::{Support, SupportId};
 use crate::types::generics::{ApplySpecialization, GenericContext, Specialization};
 use crate::types::relation::TypeVarEvaluation;
 use crate::types::typevar::{
-    BoundTypeVarIdentity, ParamSpecAttrKind, TypeVarConstraints, TypeVarDomain, TypeVarFreshening, TypeVarNonce,
-    TypeVarSet,
+    BoundTypeVarIdentity, ParamSpecAttrKind, TypeVarConstraints, TypeVarDomain, TypeVarFreshening,
+    TypeVarNonce, TypeVarSet,
 };
 use crate::types::visitor::{
     NonAtomicType, TypeKind, TypeVisitor, any_over_type_expanding_aliases,
@@ -473,7 +473,9 @@ impl<'db, 'c> ConstraintSet<'db, 'c> {
     }
 
     pub(crate) fn matches_ordered_key(self, key: &mut OrderedConstraintSetKey) -> bool {
-        let Ok(diagram) = self.diagram() else { return false; };
+        let Ok(diagram) = self.diagram() else {
+            return false;
+        };
         if key.builder != std::ptr::from_ref(diagram.builder).cast() || key.node != diagram.node {
             return false;
         }
@@ -662,7 +664,9 @@ impl<'db, 'c> ConstraintSet<'db, 'c> {
         db: &'db dyn Db,
         mut filter: impl FnMut(BoundTypeVarInstance<'db>) -> bool,
     ) -> TypeVarSet<'db> {
-        let Ok(diagram) = self.diagram() else { return TypeVarSet::None; };
+        let Ok(diagram) = self.diagram() else {
+            return TypeVarSet::None;
+        };
         let storage = diagram.builder.storage.borrow();
         let Some(support) = storage.node_support(diagram.node) else {
             return TypeVarSet::None;
@@ -790,13 +794,23 @@ impl<'db, 'c> ConstraintSet<'db, 'c> {
         let budget = SolutionBudget::default();
         let mut limits = SolutionLimits::bounded(budget, construction);
         let candidates = CandidateSolutions::compute_with_limits(
-            db, env, self, inferable, &mut limits, UnspecializedTypeVarPolicy::Ignore,
+            db,
+            env,
+            self,
+            inferable,
+            &mut limits,
+            UnspecializedTypeVarPolicy::Ignore,
             CandidateSearch::FirstValid(limit),
         )?;
         let build = diagram.builder.with_budget(construction);
         let result = candidates.solve_with_limits(
-            db, env, &mut limits, &mut ProjectionTypeBudget::new(budget.type_terms),
-            |_variance, bounds| CandidateSolutions::try_solve_with_preference(db, env, build, bounds, true),
+            db,
+            env,
+            &mut limits,
+            &mut ProjectionTypeBudget::new(budget.type_terms),
+            |_variance, bounds| {
+                CandidateSolutions::try_solve_with_preference(db, env, build, bounds, true)
+            },
         );
         if let Err(error @ ProjectionError::ConstructionBudgetExceeded) = result {
             return Err(error);
@@ -807,7 +821,11 @@ impl<'db, 'c> ConstraintSet<'db, 'c> {
         // domains. If the walk reached its limit, we only know the count when selection
         // confirms that many solutions. Otherwise check all paths with the usual budget.
         if selected != Some(limit)
-            && let CandidateSolutions::Constrained { paths, inferable: _, incomplete: _ } = &candidates
+            && let CandidateSolutions::Constrained {
+                paths,
+                inferable: _,
+                incomplete: _,
+            } = &candidates
             && paths
                 .iter()
                 .filter(|path| matches!(path.validity, SolutionValidity::Valid))
@@ -1243,26 +1261,29 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
                 }
             }
         }
-        let (node, source_order) = storage.quantify(
+        let Ok((node, source_order)) = storage.quantify(
             db,
             env,
             ConstraintProvenance::INFERRED,
             &locals,
             self.node,
             self.source_order,
-        );
+            budget,
+        ) else {
+            return (ConstraintSet::BudgetExceeded, inferable);
+        };
         if node != self.node {
             // Retaining a proved quantifier can grow an equivalent recursive query result
             // at every iteration. A truth can depend parametrically on rigid free variables,
             // so normalize changed scopes using the bounded proof rather than free support.
             match node.is_unsatisfiable(
-                    db,
-                    env,
-                    &mut storage,
-                    TypeVarSet::None,
-                    source_order,
-                    Polarity::Negative,
-                    SolutionLimits::bounded(SolutionBudget::default(), budget),
+                db,
+                env,
+                &mut storage,
+                TypeVarSet::None,
+                source_order,
+                Polarity::Negative,
+                SolutionLimits::bounded(SolutionBudget::default(), budget),
             ) {
                 Ok(true) => return (ConstraintSet::always(builder), inferable),
                 Err(ProjectionError::ConstructionBudgetExceeded) => {
@@ -1271,7 +1292,10 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
                 _ => {}
             }
         }
-        (ConstraintSet::from_node(builder, node, source_order), inferable)
+        (
+            ConstraintSet::from_node(builder, node, source_order),
+            inferable,
+        )
     }
 
     /// Applies a type mapping to every constraint in this constraint set.
@@ -1281,20 +1305,23 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
         type_mapping: &TypeMapping<'_, 'db>,
         tcx: TypeContext<'db>,
         visitor: &ApplyTypeMappingVisitor<'_, 'db>,
-    ) -> ConstraintSet<'db, 'c> {
+        budget: &ConstructionBudget,
+    ) -> Result<(NodeId, Option<SourceOrderId>), ProjectionError> {
         fn rebuild_node(
             storage: &mut ConstraintSetStorage<'_>,
             old_node: NodeId,
             mapped_constraints: &FxHashMap<ConstraintId, (NodeId, Option<SourceOrderId>)>,
             mapped_nodes: &mut FxHashMap<NodeId, NodeId>,
-        ) -> NodeId {
+            budget: &ConstructionBudget,
+        ) -> Result<NodeId, ProjectionError> {
             if old_node.is_terminal() {
-                return old_node;
+                return Ok(old_node);
             }
             if let Some(mapped) = mapped_nodes.get(&old_node) {
-                return *mapped;
+                return Ok(*mapped);
             }
 
+            budget.visit()?;
             let old_interior = storage.interior_node_data(old_node);
             let (condition, _) = mapped_constraints[&old_interior.constraint];
             let if_true = rebuild_node(
@@ -1302,24 +1329,26 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
                 old_interior.if_true,
                 mapped_constraints,
                 mapped_nodes,
-            );
+                budget,
+            )?;
             let if_uncertain = rebuild_node(
                 storage,
                 old_interior.if_uncertain,
                 mapped_constraints,
                 mapped_nodes,
-            );
+                budget,
+            )?;
             let if_false = rebuild_node(
                 storage,
                 old_interior.if_false,
                 mapped_constraints,
                 mapped_nodes,
-            );
-            let mapped = condition
-                .ite_uncertain(storage, if_true, if_uncertain, if_false, &ConstructionBudget::Unlimited)
-                .expect("unlimited construction");
+                budget,
+            )?;
+            let mapped =
+                condition.ite_uncertain(storage, if_true, if_uncertain, if_false, budget)?;
             mapped_nodes.insert(old_node, mapped);
-            mapped
+            Ok(mapped)
         }
 
         let constraints = self.ordered_constraints();
@@ -1331,11 +1360,17 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
             else {
                 continue;
             };
+            budget.visit()?;
             let storage = self.builder.storage.borrow();
             let constraint = storage.constraint_data(constraint_id).clone();
             drop(storage);
-            let mapped =
-                constraint.apply_type_mapping_impl(db, self.builder, type_mapping, tcx, visitor);
+            let mapped = constraint.apply_type_mapping_impl(
+                db,
+                self.builder.with_budget(budget),
+                type_mapping,
+                tcx,
+                visitor,
+            )?;
             entry.insert(mapped);
         }
 
@@ -1350,17 +1385,16 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
                     },
                 )
             });
-        ConstraintSet::from_node(
-            self.builder,
-            rebuild_node(
-                &mut storage,
-                self.node,
-                &mapped_constraints,
-                &mut FxHashMap::default(),
-            ),
-            source_order,
-        )
+        let node = rebuild_node(
+            &mut storage,
+            self.node,
+            &mapped_constraints,
+            &mut FxHashMap::default(),
+            budget,
+        )?;
+        Ok((node, source_order))
     }
+
     /// Orders the immediate constraints without flattening quantified scopes.
     fn ordered_constraints(self) -> SmallVec<[ConstraintId; 8]> {
         let storage = self.builder.storage.borrow();
@@ -1371,7 +1405,6 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
         constraints.sort_by_key(|constraint| source_orders.get_index_of(constraint));
         constraints
     }
-
 }
 
 impl<'db, 'c> ConstraintSet<'db, 'c> {
@@ -1382,10 +1415,17 @@ impl<'db, 'c> ConstraintSet<'db, 'c> {
         tcx: TypeContext<'db>,
         visitor: &ApplyTypeMappingVisitor<'_, 'db>,
     ) -> Self {
-        match self {
-            Self::Valid(diagram) => diagram.apply_type_mapping_impl(db, type_mapping, tcx, visitor),
-            Self::BudgetExceeded => self,
-        }
+        let Self::Valid(diagram) = self else {
+            return self;
+        };
+        let mapped = diagram.apply_type_mapping_impl(
+            db,
+            type_mapping,
+            tcx,
+            visitor,
+            &ConstructionBudget::Unlimited,
+        );
+        Self::from_result(diagram.builder, mapped)
     }
 
     /// Universally abstracts constraints involving the given type variables from this TDD.
@@ -1879,14 +1919,16 @@ impl<'db> ConstraintSetStorage<'db> {
         locals: &Support,
         body: NodeId,
         source_order: Option<SourceOrderId>,
-    ) -> (NodeId, Option<SourceOrderId>) {
+        budget: &ConstructionBudget,
+    ) -> Result<(NodeId, Option<SourceOrderId>), ProjectionError> {
         if self
             .node_support(body)
             .is_none_or(|body_support| !locals.overlaps_with(body_support))
         {
-            return (body, source_order);
+            return Ok((body, source_order));
         }
 
+        budget.visit()?;
         let context = GenericContext::from_typevar_instances(
             db,
             env,
@@ -1924,22 +1966,23 @@ impl<'db> ConstraintSetStorage<'db> {
         let builder = ConstraintSetBuilder::new();
         *builder.storage.borrow_mut() = std::mem::take(self);
         let mapped = ConstraintSet::from_node(&builder, body, source_order)
+            .diagram()
+            .expect("freshly constructed diagram")
             .apply_type_mapping_impl(
                 db,
                 &mapping,
                 TypeContext::default(),
                 &ApplyTypeMappingVisitor::new(env),
+                budget,
             );
-        let mapped = mapped.diagram().expect("unlimited construction");
-        let body = mapped.node;
-        let source_order = mapped.source_order;
         *self = std::mem::take(&mut *builder.storage.borrow_mut());
+        let (body, source_order) = mapped?;
 
         let Some(existential) = ExistentialBound::new(self, provenance, locals, body, source_order)
         else {
-            return (body, source_order);
+            return Ok((body, source_order));
         };
-        Constraint::Existential(existential).new_node(db, env, self)
+        Ok(Constraint::Existential(existential).new_node(db, env, self))
     }
 
     /// Interns a single typevar, giving it a stable order in this builder
@@ -2416,13 +2459,21 @@ impl<'db> ConstraintSetStorage<'db> {
                 let if_uncertain = self.node(old.if_uncertain)?;
                 let if_false = self.node(old.if_false)?;
                 let (condition, _) = self.constraint(old.constraint)?;
-                let remapped =
-                    condition.ite_uncertain(self.storage, if_true, if_uncertain, if_false, self.budget)?;
+                let remapped = condition.ite_uncertain(
+                    self.storage,
+                    if_true,
+                    if_uncertain,
+                    if_false,
+                    self.budget,
+                )?;
                 self.nodes.insert(old_node, remapped);
                 Ok(remapped)
             }
 
-            fn constraint(&mut self, old: ConstraintId) -> Result<(NodeId, Option<SourceOrderId>), ProjectionError> {
+            fn constraint(
+                &mut self,
+                old: ConstraintId,
+            ) -> Result<(NodeId, Option<SourceOrderId>), ProjectionError> {
                 let index = self.inner.retained_constraint_index(old);
                 if let Some(remapped) = self.constraints[index] {
                     return Ok(remapped);
@@ -2439,7 +2490,10 @@ impl<'db> ConstraintSetStorage<'db> {
                         } = existential.clone();
                         let provenance = self.provenance.unwrap_or(provenance);
                         let body = self.node(body)?;
-                        let source_order = source_order.map(|order| self.source_order(order)).transpose()?.flatten();
+                        let source_order = source_order
+                            .map(|order| self.source_order(order))
+                            .transpose()?
+                            .flatten();
                         let locals = Support::from_typevars(locals.iter().map(|typevar| {
                             self.storage
                                 .intern_typevar(self.db, self.inner.typevars[typevar])
@@ -2455,7 +2509,8 @@ impl<'db> ConstraintSetStorage<'db> {
                                 &locals,
                                 body,
                                 source_order,
-                            )
+                                self.budget,
+                            )?
                         } else {
                             let Some(existential) = ExistentialBound::new(
                                 self.storage,
@@ -2481,7 +2536,10 @@ impl<'db> ConstraintSetStorage<'db> {
                 Ok(remapped)
             }
 
-            fn source_order(&mut self, old: SourceOrderId) -> Result<Option<SourceOrderId>, ProjectionError> {
+            fn source_order(
+                &mut self,
+                old: SourceOrderId,
+            ) -> Result<Option<SourceOrderId>, ProjectionError> {
                 if let SourceOrderMapping::Mapped(remapped) = self.source_orders[old.index()] {
                     return Ok(remapped);
                 }
@@ -3525,7 +3583,13 @@ impl NodeId {
         mut limits: SolutionLimits<'_>,
     ) -> Result<bool, ProjectionError> {
         self.is_unsatisfiable_with_limits(
-            db, env, storage, inferable, source_order, polarity, &mut limits,
+            db,
+            env,
+            storage,
+            inferable,
+            source_order,
+            polarity,
+            &mut limits,
         )
     }
 
@@ -3612,8 +3676,15 @@ impl NodeId {
 
         let cycles = storage.satisfiability_cycles;
         let orders = storage.calculate_source_orders(source_order);
-        let (mut walker, mut path) =
-            SolutionWalker::for_node(db, env, storage, orders, inferable, *limits, (self, source_order));
+        let (mut walker, mut path) = SolutionWalker::for_node(
+            db,
+            env,
+            storage,
+            orders,
+            inferable,
+            *limits,
+            (self, source_order),
+        );
         let result = walker
             .is_never_satisfied(db, env, storage, &mut path, polarity)
             .continue_ok();
@@ -3622,10 +3693,9 @@ impl NodeId {
             if let Ok(Satisfiability::Satisfiable | Satisfiability::Unsatisfiable) = result
                 && storage.satisfiability_cycles == cycles
             {
-                storage.never_satisfied_cache.insert(
-                    key,
-                    Some(result == Ok(Satisfiability::Unsatisfiable)),
-                );
+                storage
+                    .never_satisfied_cache
+                    .insert(key, Some(result == Ok(Satisfiability::Unsatisfiable)));
             } else {
                 storage.never_satisfied_cache.remove(&key);
             }
@@ -5054,13 +5124,18 @@ impl<'db> CandidateResidual<'db> {
             let when_diagram = continue_if_ok(when.diagram())?;
             let ambient = {
                 let mut storage = builder.storage.borrow_mut();
-                let support = Support::free_variables(db, env, &mut storage, when_diagram.node, limits)?;
+                let support =
+                    Support::free_variables(db, env, &mut storage, when_diagram.node, limits)?;
                 let validations = Validations::from_support(
-                    db, env, &mut storage, joint_inferable, &support, TypeVarSet::None,
+                    db,
+                    env,
+                    &mut storage,
+                    joint_inferable,
+                    &support,
+                    TypeVarSet::None,
                 );
-                let (node, source_order) = continue_if_ok(
-                    validations.as_constraint_set(&mut storage, build.budget),
-                )?;
+                let (node, source_order) =
+                    continue_if_ok(validations.as_constraint_set(&mut storage, build.budget))?;
                 ConstraintSet::from_node(builder, node, source_order)
             };
             // Closed caller outputs need existence of local witnesses, rather than inferred
@@ -5309,7 +5384,13 @@ impl<'db> CandidateSolutions<'db> {
         search: CandidateSearch,
     ) -> Result<Self, ProjectionError> {
         Self::compute_with_limits(
-            db, env, set, inferable, &mut limits, unspecialized_type_var_policy, search,
+            db,
+            env,
+            set,
+            inferable,
+            &mut limits,
+            unspecialized_type_var_policy,
+            search,
         )
     }
 
@@ -5349,8 +5430,15 @@ impl<'db> CandidateSolutions<'db> {
 
         let source_orders =
             source_orders.unwrap_or_else(|| storage.calculate_source_orders(source_order));
-        let (walker, mut path) =
-            SolutionWalker::for_node(db, env, storage, source_orders, inferable, *limits, (node, source_order));
+        let (walker, mut path) = SolutionWalker::for_node(
+            db,
+            env,
+            storage,
+            source_orders,
+            inferable,
+            *limits,
+            (node, source_order),
+        );
         let mut walker = walker
             .with_unspecialized_type_var_policy(unspecialized_type_var_policy)
             .with_search(search);
@@ -5643,7 +5731,10 @@ impl<'db> CandidateSolutions<'db> {
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        mut choose: impl FnMut(TypeVarVariance, &CandidateTypeVarSolution<'db>) -> PathBoundSolution<'db>,
+        mut choose: impl FnMut(
+            TypeVarVariance,
+            &CandidateTypeVarSolution<'db>,
+        ) -> PathBoundSolution<'db>,
     ) -> Solutions<'db> {
         let mut type_budget = ProjectionTypeBudget::new(SolutionBudget::default().type_terms);
         self.try_solve_with(
@@ -5669,7 +5760,10 @@ impl<'db> CandidateSolutions<'db> {
             TypeVarVariance,
             &CandidateTypeVarSolution<'db>,
         ) -> Result<PathBoundSolution<'db>, ProjectionError>,
-        check_solution: impl FnMut(&Solution<'db>, &mut ProjectionTypeBudget) -> ControlFlow<ProjectionError>,
+        check_solution: impl FnMut(
+            &Solution<'db>,
+            &mut ProjectionTypeBudget,
+        ) -> ControlFlow<ProjectionError>,
     ) -> ControlFlow<ProjectionError, Solutions<'db>> {
         self.try_collect_solutions(
             type_budget,
@@ -6449,7 +6543,12 @@ impl InteriorNode {
                                 Assignment::Negative(id) => {
                                     let (condition, order) =
                                         Node::new_constraint(storage, id.into_inner());
-                                    (continue_if_ok(condition.negate(storage, self.construction))?, order)
+                                    (
+                                        continue_if_ok(
+                                            condition.negate(storage, self.construction),
+                                        )?,
+                                        order,
+                                    )
                                 }
                                 Assignment::Unconstrained(_) => continue,
                             };
@@ -6528,8 +6627,15 @@ impl InteriorNode {
             should_remove,
             construction,
         };
-        let (node, derived_source_order) =
-            path.visit(db, env, storage, inferable, self.node(), &mut visitor, construction)?;
+        let (node, derived_source_order) = path.visit(
+            db,
+            env,
+            storage,
+            inferable,
+            self.node(),
+            &mut visitor,
+            construction,
+        )?;
         let derived_source_order =
             path.projection_source_order(storage, source_order, derived_source_order);
         // Comparing lower and upper callable bounds can capture a generic signature in
@@ -7084,14 +7190,17 @@ mod tests {
         let env = db.program_environment();
         let mut storage = body.builder.storage.borrow_mut();
         let locals = Support::from_typevar_set(db, &mut storage, locals);
-        let (node, source_order) = storage.quantify(
-            db,
-            &env,
-            ConstraintProvenance::INFERRED,
-            &locals,
-            body.node,
-            body.source_order,
-        );
+        let (node, source_order) = storage
+            .quantify(
+                db,
+                &env,
+                ConstraintProvenance::INFERRED,
+                &locals,
+                body.node,
+                body.source_order,
+                &ConstructionBudget::Unlimited,
+            )
+            .unwrap();
         ConstraintSet::from_node(body.builder, node, source_order)
     }
 
@@ -7359,7 +7468,8 @@ mod tests {
                     db,
                     &env,
                     builder.unlimited(),
-                    ConstraintProvenance::INFERRED, TypeVarSet::All,
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                     local,
                     witness,
                 );
@@ -7370,7 +7480,7 @@ mod tests {
                     &env,
                     builder.unlimited(),
                     TypeVarSet::from_typevars(db, [local]),
-                    TypeVarSet::All
+                    TypeVarSet::All,
                 );
                 let expected = allowed.contains(&witness);
                 assert_eq!(scoped.is_trivially_always_satisfied(), expected);
@@ -7383,14 +7493,22 @@ mod tests {
                     !expected
                 );
                 assert_eq!(
-                    scoped
-                        .negate(db, builder.unlimited())
-                        .is_always_satisfied(db, &env, TypeVarSet::None),
+                    scoped.negate(db, builder.unlimited()).is_always_satisfied(
+                        db,
+                        &env,
+                        TypeVarSet::None
+                    ),
                     !expected
                 );
                 let nested = create_constraint(db, builder.unlimited(), outer, KnownClass::Int)
                     .and(db, builder.unlimited(), || scoped)
-                    .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [outer]), TypeVarSet::All);
+                    .reduce_inferable(
+                        db,
+                        &env,
+                        builder.unlimited(),
+                        TypeVarSet::from_typevars(db, [outer]),
+                        TypeVarSet::All,
+                    );
                 assert_eq!(
                     nested.is_always_satisfied(db, &env, TypeVarSet::None),
                     expected
@@ -7420,12 +7538,18 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             string,
         );
-        let quantified =
-            body.reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
+        let quantified = body.reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        );
         // Only the binder's declarations apply: this query leaves Free rigid and ignores its
         // declared upper bound, just as it does for a relation without a quantifier.
         assert!(!quantified.is_never_satisfied(db, &env, TypeVarSet::None));
@@ -7436,7 +7560,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             free,
             string,
         );
@@ -7454,7 +7579,8 @@ mod tests {
                 db,
                 &env,
                 builder,
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 local,
                 string,
             )
@@ -7463,7 +7589,7 @@ mod tests {
                 &env,
                 builder,
                 TypeVarSet::from_typevars(db, [local]),
-                TypeVarSet::All
+                TypeVarSet::All,
             )
         });
         owned = ConstraintSetBuilder::new().into_owned(|builder| builder.load(db, &env, &owned));
@@ -7497,7 +7623,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             left,
             Type::TypeVar(right),
         )
@@ -7507,23 +7634,24 @@ mod tests {
             &env,
             builder.unlimited(),
             TypeVarSet::from_typevars(db, [left, right]),
-            TypeVarSet::All
+            TypeVarSet::All,
         );
         // The local range admits a witness, but cannot establish a rigid caller condition.
         assert!(!quantified.is_always_satisfied(db, &env, TypeVarSet::None));
         assert!(!quantified.is_never_satisfied(db, &env, TypeVarSet::None));
-        assert!(quantified.iff(db, builder.unlimited(), condition).is_always_satisfied(
-            db,
-            &env,
-            TypeVarSet::None
-        ));
+        assert!(
+            quantified
+                .iff(db, builder.unlimited(), condition)
+                .is_always_satisfied(db, &env, TypeVarSet::None)
+        );
 
         let builder = ConstraintSetBuilder::new();
         let with_free_lower = ConstraintSet::constrain_typevar_upper_bound(
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             right,
             Type::TypeVar(left),
         )
@@ -7532,7 +7660,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 right,
                 Type::TypeVar(free),
             )
@@ -7542,7 +7671,7 @@ mod tests {
             &env,
             builder.unlimited(),
             TypeVarSet::from_typevars(db, [left, right]),
-            TypeVarSet::All
+            TypeVarSet::All,
         );
         assert!(with_free_lower.is_trivially_always_satisfied());
 
@@ -7572,7 +7701,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             left,
             Type::TypeVar(right),
         )
@@ -7581,7 +7711,7 @@ mod tests {
             &env,
             builder.unlimited(),
             TypeVarSet::from_typevars(db, [left, right]),
-            TypeVarSet::All
+            TypeVarSet::All,
         );
         assert!(!incompatible.is_always_satisfied(db, &env, TypeVarSet::None));
         assert!(incompatible.is_never_satisfied(db, &env, TypeVarSet::None));
@@ -7596,8 +7726,13 @@ mod tests {
         let unrelated = create_typevar(db, "Unrelated");
         let locals = TypeVarSet::from_typevars(db, [local]);
         let owned = ConstraintSetBuilder::new().into_owned(|builder| {
-            create_constraint(db, builder, local, KnownClass::Str)
-                .reduce_inferable(db, &env, builder, locals, TypeVarSet::All)
+            create_constraint(db, builder, local, KnownClass::Str).reduce_inferable(
+                db,
+                &env,
+                builder,
+                locals,
+                TypeVarSet::All,
+            )
         });
         assert!(owned.query(|_, set| set.is_always_satisfied(db, &env, TypeVarSet::None)));
 
@@ -7641,17 +7776,20 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             string,
             Type::TypeVar(free),
         );
-        let quantified = body.reduce_inferable(db, &env, builder.unlimited(), locals, TypeVarSet::All);
+        let quantified =
+            body.reduce_inferable(db, &env, builder.unlimited(), locals, TypeVarSet::All);
         let obligation = ConstraintSet::constrain_typevar_lower_bound(
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             free,
             string,
         );
@@ -7697,12 +7835,19 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             string,
             Type::TypeVar(free),
         )
-        .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
+        .reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        );
         let negative = quantified.negate(db, builder.unlimited());
         assert!(!negative.is_always_satisfied(db, &env, TypeVarSet::None));
         assert!(!negative.is_never_satisfied(db, &env, TypeVarSet::None));
@@ -7763,17 +7908,25 @@ mod tests {
         let body = create_constraint(db, builder.unlimited(), local, KnownClass::Int)
             .and(db, builder.unlimited(), || int_str)
             .or(db, builder.unlimited(), || {
-                create_constraint(db, builder.unlimited(), local, KnownClass::Str)
-                    .and(db, builder.unlimited(), || str_int)
+                create_constraint(db, builder.unlimited(), local, KnownClass::Str).and(
+                    db,
+                    builder.unlimited(),
+                    || str_int,
+                )
             });
-        let quantified =
-            body.reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
-        let covered = int_str.or(db, builder.unlimited(), || str_int);
-        assert!(quantified.iff(db, builder.unlimited(), covered).is_always_satisfied(
+        let quantified = body.reduce_inferable(
             db,
             &env,
-            TypeVarSet::None
-        ));
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        );
+        let covered = int_str.or(db, builder.unlimited(), || str_int);
+        assert!(
+            quantified
+                .iff(db, builder.unlimited(), covered)
+                .is_always_satisfied(db, &env, TypeVarSet::None)
+        );
         assert!(
             quantified
                 .and(db, builder.unlimited(), || left_int)
@@ -7792,18 +7945,28 @@ mod tests {
         let left = create_typevar(db, "Left");
         let right = create_typevar(db, "Right");
         let builder = ConstraintSetBuilder::new();
-        let int_str =
-            create_constraint(db, builder.unlimited(), left, KnownClass::Int).and(db, builder.unlimited(), || {
-                create_constraint(db, builder.unlimited(), right, KnownClass::Str)
-            });
-        let str_int =
-            create_constraint(db, builder.unlimited(), left, KnownClass::Str).and(db, builder.unlimited(), || {
-                create_constraint(db, builder.unlimited(), right, KnownClass::Int)
-            });
+        let int_str = create_constraint(db, builder.unlimited(), left, KnownClass::Int).and(
+            db,
+            builder.unlimited(),
+            || create_constraint(db, builder.unlimited(), right, KnownClass::Str),
+        );
+        let str_int = create_constraint(db, builder.unlimited(), left, KnownClass::Str).and(
+            db,
+            builder.unlimited(),
+            || create_constraint(db, builder.unlimited(), right, KnownClass::Int),
+        );
         let pairs = int_str.or(db, builder.unlimited(), || str_int);
         let excluded = create_constraint(db, builder.unlimited(), local, KnownClass::Bytes)
-            .and(db, builder.unlimited(), || pairs.negate(db, builder.unlimited()))
-            .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
+            .and(db, builder.unlimited(), || {
+                pairs.negate(db, builder.unlimited())
+            })
+            .reduce_inferable(
+                db,
+                &env,
+                builder.unlimited(),
+                TypeVarSet::from_typevars(db, [local]),
+                TypeVarSet::All,
+            );
         let negative = excluded.negate(db, builder.unlimited());
         let inferable = TypeVarSet::from_typevars(db, [left, right]);
         let expected = Solutions::Constrained(SolutionPaths::Complete(
@@ -7855,13 +8018,22 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             KnownClass::Str.to_instance(db, &env),
             Type::TypeVar(free),
         )
-        .and(db, builder.unlimited(), || result_int.negate(db, builder.unlimited()))
-        .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
+        .and(db, builder.unlimited(), || {
+            result_int.negate(db, builder.unlimited())
+        })
+        .reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        );
         let negative = excluded.negate(db, builder.unlimited());
         // Result=int refutes the body for every Free. Other Result choices still depend
         // on the rigid free variable, even after refining the negative witness condition.
@@ -7890,17 +8062,30 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             string,
             Type::TypeVar(free),
         )
-        .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
+        .reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        );
         let body = inner.negate(db, builder.unlimited());
         for (outer, satisfiable) in [(KnownClass::Int, true), (KnownClass::Object, false)] {
             let scoped = create_constraint(db, builder.unlimited(), free, outer)
                 .and(db, builder.unlimited(), || body)
-                .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [free]), TypeVarSet::All);
+                .reduce_inferable(
+                    db,
+                    &env,
+                    builder.unlimited(),
+                    TypeVarSet::from_typevars(db, [free]),
+                    TypeVarSet::All,
+                );
             assert_eq!(
                 scoped.is_always_satisfied(db, &env, TypeVarSet::None),
                 satisfiable
@@ -7910,8 +8095,13 @@ mod tests {
                 !satisfiable
             );
         }
-        let scoped =
-            body.reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [free]), TypeVarSet::All);
+        let scoped = body.reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [free]),
+            TypeVarSet::All,
+        );
         assert!(!scoped.is_never_satisfied(db, &env, TypeVarSet::None));
     }
 
@@ -7924,8 +8114,18 @@ mod tests {
         let local = create_typevar(db, "Local");
         let locals = TypeVarSet::from_typevars(db, [local]);
         let quantify = |body| quantify_constraint(db, body, locals);
-        let strings = quantify(create_constraint(db, builder.unlimited(), local, KnownClass::Str));
-        let bytes = quantify(create_constraint(db, builder.unlimited(), local, KnownClass::Bytes));
+        let strings = quantify(create_constraint(
+            db,
+            builder.unlimited(),
+            local,
+            KnownClass::Str,
+        ));
+        let bytes = quantify(create_constraint(
+            db,
+            builder.unlimited(),
+            local,
+            KnownClass::Bytes,
+        ));
         let independent = strings.and(db, builder.unlimited(), || bytes);
         assert!(independent.is_always_satisfied(db, &env, TypeVarSet::None));
         assert!(!independent.is_never_satisfied(db, &env, TypeVarSet::None));
@@ -7934,11 +8134,13 @@ mod tests {
             Ok(Solutions::Unconstrained),
         );
 
-        let shared = quantify(create_constraint(db, builder.unlimited(), local, KnownClass::Str).and(
-            db,
-            builder.unlimited(),
-            || create_constraint(db, builder.unlimited(), local, KnownClass::Bytes),
-        ));
+        let shared = quantify(
+            create_constraint(db, builder.unlimited(), local, KnownClass::Str).and(
+                db,
+                builder.unlimited(),
+                || create_constraint(db, builder.unlimited(), local, KnownClass::Bytes),
+            ),
+        );
         assert!(shared.is_never_satisfied(db, &env, TypeVarSet::None));
 
         // The outer binder owns the original occurrence; the inner binder retains its own.
@@ -7964,7 +8166,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 local,
                 Type::TypeVar(free),
             ),
@@ -7982,7 +8185,8 @@ mod tests {
                 &ApplyTypeMappingVisitor::new(&env),
             )
         };
-        let independent = mapped(KnownClass::Str).and(db, builder.unlimited(), || mapped(KnownClass::Bytes));
+        let independent =
+            mapped(KnownClass::Str).and(db, builder.unlimited(), || mapped(KnownClass::Bytes));
         assert!(independent.is_always_satisfied(db, &env, TypeVarSet::None));
         assert!(!independent.is_never_satisfied(db, &env, TypeVarSet::None));
 
@@ -8024,7 +8228,8 @@ mod tests {
                     db,
                     &env,
                     builder,
-                    ConstraintProvenance::INFERRED, TypeVarSet::All,
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                     local,
                     Type::TypeVar(free),
                 )
@@ -8103,7 +8308,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             args,
             positional,
         )
@@ -8112,7 +8318,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 kwargs,
                 keywords,
             )
@@ -8122,7 +8329,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 captured_kwargs,
                 keywords,
             )
@@ -8132,7 +8340,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 keyword_parameters,
                 keywords,
             )
@@ -8144,7 +8353,7 @@ mod tests {
             &env,
             builder.unlimited(),
             TypeVarSet::from_typevars(db, [paramspec]),
-            TypeVarSet::All
+            TypeVarSet::All,
         );
         assert!(reduced.is_always_satisfied(db, &env, TypeVarSet::None));
         let scoped = quantify_constraint(
@@ -8162,7 +8371,9 @@ mod tests {
             Ok(Solutions::Unconstrained)
         );
         let storage = builder.storage.borrow();
-        let constraint = storage.interior_node_data(scoped.diagram().unwrap().node).constraint;
+        let constraint = storage
+            .interior_node_data(scoped.diagram().unwrap().node)
+            .constraint;
         let constraint = storage.constraint_data(constraint);
         assert_matches!(constraint, Constraint::Existential(_));
         let Constraint::Existential(existential) = constraint else {
@@ -8223,7 +8434,9 @@ mod tests {
         let args_only = quantify_constraint(db, body, TypeVarSet::from_typevars(db, [args]));
         {
             let storage = builder.storage.borrow();
-            let scoped_constraint = storage.interior_node_data(args_only.diagram().unwrap().node).constraint;
+            let scoped_constraint = storage
+                .interior_node_data(args_only.diagram().unwrap().node)
+                .constraint;
             let Constraint::Existential(existential) = storage.constraint_data(scoped_constraint)
             else {
                 panic!("expected a retained positional-component scope");
@@ -8251,8 +8464,13 @@ mod tests {
         }
 
         // Quantifying a component alone leaves the other component's identity free.
-        let positional_only =
-            body.reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [args]), TypeVarSet::All);
+        let positional_only = body.reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [args]),
+            TypeVarSet::All,
+        );
         let integer = KnownClass::Int.to_instance(db, &env);
         let incompatible_keywords =
             KnownClass::Dict.to_specialized_instance(db, &env, &[string, integer]);
@@ -8261,7 +8479,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 kwargs,
                 incompatible_keywords,
             )
@@ -8327,7 +8546,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 local,
                 string,
             )
@@ -8336,7 +8556,8 @@ mod tests {
                     db,
                     &env,
                     builder.unlimited(),
-                    ConstraintProvenance::INFERRED, TypeVarSet::All,
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                     result,
                     list_local,
                 )
@@ -8346,7 +8567,7 @@ mod tests {
                 &env,
                 builder.unlimited(),
                 TypeVarSet::from_typevars(db, [local]),
-                TypeVarSet::All
+                TypeVarSet::All,
             );
             let set = match context {
                 Some(context) => set.and(db, builder.unlimited(), || {
@@ -8354,7 +8575,8 @@ mod tests {
                         db,
                         &env,
                         builder.unlimited(),
-                        ConstraintProvenance::INFERRED, TypeVarSet::All,
+                        ConstraintProvenance::INFERRED,
+                        TypeVarSet::All,
                         result,
                         context,
                     )
@@ -8419,7 +8641,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             string,
             Type::TypeVar(free),
@@ -8429,14 +8652,21 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 result,
                 literal,
             )
             .negate(db, builder.unlimited())
         });
         let set = body
-            .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All)
+            .reduce_inferable(
+                db,
+                &env,
+                builder.unlimited(),
+                TypeVarSet::from_typevars(db, [local]),
+                TypeVarSet::All,
+            )
             .negate(db, builder.unlimited());
         let candidates = CandidateSolutions::compute(
             db,
@@ -8446,7 +8676,8 @@ mod tests {
             SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
             UnspecializedTypeVarPolicy::Retain,
             CandidateSearch::All(ReportDiagnostics::Yes),
-        ).unwrap();
+        )
+        .unwrap();
         let CandidateSolutions::Constrained {
             inferable: _,
             paths,
@@ -8487,7 +8718,8 @@ mod tests {
                     db,
                     &env,
                     builder.unlimited(),
-                    ConstraintProvenance::INFERRED, TypeVarSet::All,
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                     local,
                     ground,
                 )
@@ -8496,7 +8728,8 @@ mod tests {
                         db,
                         &env,
                         builder.unlimited(),
-                        ConstraintProvenance::INFERRED, TypeVarSet::All,
+                        ConstraintProvenance::INFERRED,
+                        TypeVarSet::All,
                         caller,
                         Type::TypeVar(local),
                     )
@@ -8506,7 +8739,7 @@ mod tests {
                     &env,
                     builder.unlimited(),
                     TypeVarSet::from_typevars(db, [local]),
-                    TypeVarSet::All
+                    TypeVarSet::All,
                 )
             };
             let (first, second) = if reversed {
@@ -8521,7 +8754,8 @@ mod tests {
                         db,
                         &env,
                         builder.unlimited(),
-                        ConstraintProvenance::INFERRED, TypeVarSet::All,
+                        ConstraintProvenance::INFERRED,
+                        TypeVarSet::All,
                         caller,
                         selected,
                     )
@@ -8567,11 +8801,18 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             Type::TypeVar(caller),
         )
-        .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
+        .reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        );
         let inferable = TypeVarSet::from_typevars(db, [caller]);
         for value in [integer, string, bytes] {
             let fixed = set.and(db, builder.unlimited(), || {
@@ -8579,7 +8820,8 @@ mod tests {
                     db,
                     &env,
                     builder.unlimited(),
-                    ConstraintProvenance::INFERRED, TypeVarSet::All,
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                     caller,
                     value,
                 )
@@ -8662,7 +8904,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 left,
                 Type::TypeVar(outer),
             )
@@ -8671,7 +8914,8 @@ mod tests {
                     db,
                     &env,
                     builder.unlimited(),
-                    ConstraintProvenance::INFERRED, TypeVarSet::All,
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                     right,
                     Type::TypeVar(left),
                 )
@@ -8682,7 +8926,8 @@ mod tests {
                         db,
                         &env,
                         builder.unlimited(),
-                        ConstraintProvenance::INFERRED, TypeVarSet::All,
+                        ConstraintProvenance::INFERRED,
+                        TypeVarSet::All,
                         left,
                         string,
                     )
@@ -8741,9 +8986,15 @@ mod tests {
                 inferable: locals,
                 unspecialized_type_var_policy: UnspecializedTypeVarPolicy::Ignore,
             };
-            let holds = residual.replay_holds(
-                db, &env, replay, &mut SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
-            ).continue_ok().unwrap();
+            let holds = residual
+                .replay_holds(
+                    db,
+                    &env,
+                    replay,
+                    &mut SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
+                )
+                .continue_ok()
+                .unwrap();
             assert_eq!(holds, expected);
         }
     }
@@ -8763,7 +9014,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             string,
         )
@@ -8772,7 +9024,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 result,
                 list_local,
             )
@@ -8782,13 +9035,20 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 local,
                 string,
             )
             .negate(db, builder.unlimited())
         })
-        .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
+        .reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        );
         // A larger local witness exists, but the selected str witness fails the negative atom.
         // Its list[str] result must not escape even as an ordinary fallback binding.
         assert_eq!(
@@ -8806,7 +9066,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 result,
                 sequence_object,
             )
@@ -8843,7 +9104,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             string,
         )
@@ -8852,12 +9114,19 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 result,
                 list_local,
             )
         })
-        .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
+        .reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        );
         let candidates = CandidateSolutions::compute(
             db,
             &env,
@@ -8866,13 +9135,18 @@ mod tests {
             SolutionLimits::bounded(SolutionBudget::default(), &ConstructionBudget::Unlimited),
             UnspecializedTypeVarPolicy::Ignore,
             CandidateSearch::All(ReportDiagnostics::Yes),
-        ).unwrap();
+        )
+        .unwrap();
         for (paths, visits, error) in [
             (usize::MAX, 0, ProjectionError::TraversalBudgetExceeded),
             (0, usize::MAX, ProjectionError::PathBudgetExceeded),
         ] {
             let mut limits = SolutionLimits::bounded(
-                SolutionBudget { paths, visits, ..SolutionBudget::default() },
+                SolutionBudget {
+                    paths,
+                    visits,
+                    ..SolutionBudget::default()
+                },
                 &ConstructionBudget::Unlimited,
             );
             assert_eq!(
@@ -8921,17 +9195,25 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 local,
                 string,
             )
-            .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All)
+            .reduce_inferable(
+                db,
+                &env,
+                builder.unlimited(),
+                TypeVarSet::from_typevars(db, [local]),
+                TypeVarSet::All,
+            )
             .and(db, builder.unlimited(), || {
                 ConstraintSet::constrain_typevar_equivalence_bound(
                     db,
                     &env,
                     builder.unlimited(),
-                    ConstraintProvenance::INFERRED, TypeVarSet::All,
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                     caller,
                     chosen,
                 )
@@ -8983,7 +9265,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             inner,
             integer,
         )
@@ -8992,18 +9275,32 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 outer,
                 Type::TypeVar(inner),
             )
         })
-        .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [inner]), TypeVarSet::All)
-        .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [outer]), TypeVarSet::All);
+        .reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [inner]),
+            TypeVarSet::All,
+        )
+        .reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [outer]),
+            TypeVarSet::All,
+        );
         let alternative = ConstraintSet::constrain_typevar_equivalence_bound(
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             alternative,
             string,
         )
@@ -9012,19 +9309,23 @@ mod tests {
             &env,
             builder.unlimited(),
             TypeVarSet::from_typevars(db, [alternative]),
-            TypeVarSet::All
+            TypeVarSet::All,
         );
         let same_source_free = ConstraintSet::constrain_typevar_equivalence_bound(
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             outer,
             integer,
         );
         for (set, expected) in [
             (nested.negate(db, builder.unlimited()), vec![free]),
-            (nested.or(db, builder.unlimited(), || alternative), vec![free, result]),
+            (
+                nested.or(db, builder.unlimited(), || alternative),
+                vec![free, result],
+            ),
             (
                 nested.or(db, builder.unlimited(), || same_source_free),
                 vec![free, outer],
@@ -9037,7 +9338,9 @@ mod tests {
                 &mut storage,
                 set.diagram().unwrap().node,
                 &mut SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
-            ).continue_ok().unwrap();
+            )
+            .continue_ok()
+            .unwrap();
             assert_eq!(
                 support
                     .iter()
@@ -9063,7 +9366,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 local,
                 Type::TypeVar(free),
                 Type::TypeVar(result),
@@ -9073,7 +9377,7 @@ mod tests {
                 &env,
                 builder.unlimited(),
                 TypeVarSet::from_typevars(db, [local]),
-                TypeVarSet::All
+                TypeVarSet::All,
             );
             assert_eq!(
                 set.solutions(db, &env, TypeVarSet::from_typevars(db, [result])),
@@ -9128,7 +9432,8 @@ mod tests {
                             ),
                             builder.budget,
                         )
-                    }.unwrap();
+                    }
+                    .unwrap();
                     ConstraintSet::from_node(builder.builder, node, order)
                 };
                 domain
@@ -9137,7 +9442,8 @@ mod tests {
                             db,
                             &env,
                             builder,
-                            ConstraintProvenance::INFERRED, TypeVarSet::All,
+                            ConstraintProvenance::INFERRED,
+                            TypeVarSet::All,
                             local,
                             integer,
                         )
@@ -9147,7 +9453,8 @@ mod tests {
                             db,
                             &env,
                             builder,
-                            ConstraintProvenance::INFERRED, TypeVarSet::All,
+                            ConstraintProvenance::INFERRED,
+                            TypeVarSet::All,
                             result,
                             integer,
                         )
@@ -9164,14 +9471,21 @@ mod tests {
                 solution: integer,
             }]);
             let builder = ConstraintSetBuilder::new();
-            let actual = residual.solve(
-                db,
-                &env,
-                &mut SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
-                &mut ProjectionTypeBudget::new(SolutionBudget::default().type_terms),
-                caller.clone(),
-                &mut |_, bounds| Ok(CandidateSolutions::default_solve(db, &env, &builder, bounds)),
-            ).continue_ok().unwrap();
+            let actual = residual
+                .solve(
+                    db,
+                    &env,
+                    &mut SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
+                    &mut ProjectionTypeBudget::new(SolutionBudget::default().type_terms),
+                    caller.clone(),
+                    &mut |_, bounds| {
+                        Ok(CandidateSolutions::default_solve(
+                            db, &env, &builder, bounds,
+                        ))
+                    },
+                )
+                .continue_ok()
+                .unwrap();
             if full_domain {
                 assert_eq!(actual, Some((caller, false)));
             } else if let Some((solution, incomplete)) = actual {
@@ -9196,7 +9510,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             integer,
         )
@@ -9205,18 +9520,26 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 result,
                 Type::TypeVar(local),
             )
         })
-        .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All)
+        .reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        )
         .and(db, builder.unlimited(), || {
             ConstraintSet::constrain_typevar_lower_bound(
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 result,
                 integer,
             )
@@ -9229,7 +9552,8 @@ mod tests {
             SolutionLimits::bounded(SolutionBudget::default(), &ConstructionBudget::Unlimited),
             UnspecializedTypeVarPolicy::Ignore,
             CandidateSearch::All(ReportDiagnostics::Yes),
-        ).unwrap();
+        )
+        .unwrap();
         let CandidateSolutions::Constrained {
             paths,
             inferable: _,
@@ -9287,7 +9611,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             left,
             Type::TypeVar(local),
         )
@@ -9296,13 +9621,19 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 local,
                 Type::TypeVar(right),
             )
         });
-        let quantified =
-            body.reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
+        let quantified = body.reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        );
         let inferable = TypeVarSet::from_typevars(db, [left, right]);
         let candidates = CandidateSolutions::compute(
             db,
@@ -9312,7 +9643,8 @@ mod tests {
             SolutionLimits::bounded(SolutionBudget::default(), &ConstructionBudget::Unlimited),
             UnspecializedTypeVarPolicy::Ignore,
             CandidateSearch::All(ReportDiagnostics::Yes),
-        ).unwrap();
+        )
+        .unwrap();
         let CandidateSolutions::Constrained {
             paths,
             inferable: _,
@@ -9357,8 +9689,12 @@ mod tests {
             (KnownClass::Str, KnownClass::Int, false),
         ] {
             let fixed = quantified
-                .and(db, builder.unlimited(), || create_constraint(db, builder.unlimited(), left, a))
-                .and(db, builder.unlimited(), || create_constraint(db, builder.unlimited(), right, b));
+                .and(db, builder.unlimited(), || {
+                    create_constraint(db, builder.unlimited(), left, a)
+                })
+                .and(db, builder.unlimited(), || {
+                    create_constraint(db, builder.unlimited(), right, b)
+                });
             let actual = fixed.solutions(db, &env, inferable).unwrap();
             assert_eq!(
                 matches!(actual, Solutions::Unsatisfiable(_)),
@@ -9383,7 +9719,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             Type::TypeVar(caller),
         )
@@ -9392,12 +9729,19 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 local,
                 list_caller,
             )
         })
-        .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
+        .reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        );
         let actual = set
             .solutions(db, &env, TypeVarSet::from_typevars(db, [caller]))
             .unwrap();
@@ -9432,7 +9776,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             local,
             string,
         )
@@ -9441,7 +9786,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 result,
                 list_local,
             )
@@ -9451,7 +9797,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 nested,
                 Type::TypeVar(local),
             )
@@ -9460,21 +9807,35 @@ mod tests {
                     db,
                     &env,
                     builder.unlimited(),
-                    ConstraintProvenance::INFERRED, TypeVarSet::All,
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                     nested,
                     string,
                 )
             })
-            .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [nested]), TypeVarSet::All)
+            .reduce_inferable(
+                db,
+                &env,
+                builder.unlimited(),
+                TypeVarSet::from_typevars(db, [nested]),
+                TypeVarSet::All,
+            )
             .negate(db, builder.unlimited())
         })
-        .reduce_inferable(db, &env, builder.unlimited(), TypeVarSet::from_typevars(db, [local]), TypeVarSet::All);
+        .reduce_inferable(
+            db,
+            &env,
+            builder.unlimited(),
+            TypeVarSet::from_typevars(db, [local]),
+            TypeVarSet::All,
+        );
         let set = set.and(db, builder.unlimited(), || {
             ConstraintSet::constrain_typevar_lower_bound(
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 result,
                 list_object,
             )
@@ -9513,7 +9874,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 local,
                 string,
                 upper,
@@ -9523,7 +9885,8 @@ mod tests {
                     db,
                     &env,
                     builder.unlimited(),
-                    ConstraintProvenance::INFERRED, TypeVarSet::All,
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                     result,
                     list_local,
                 )
@@ -9533,7 +9896,7 @@ mod tests {
                 &env,
                 builder.unlimited(),
                 TypeVarSet::from_typevars(db, [local]),
-                TypeVarSet::All
+                TypeVarSet::All,
             );
             let list_string = KnownClass::List.to_specialized_instance(db, &env, &[string]);
             let paths = if expected {
@@ -9565,7 +9928,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             t,
             list_of_u,
         );
@@ -9586,7 +9950,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             t,
             list_of_int,
         );
@@ -9994,22 +10359,28 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 t,
                 class.to_instance(db, &env),
             )
         };
         let bool_bound = upper(KnownClass::Bool);
         let int_bound = upper(KnownClass::Int);
-        let tautology = bool_bound
-            .negate(db, builder.unlimited())
-            .or(db, builder.unlimited(), || int_bound);
+        let tautology =
+            bool_bound
+                .negate(db, builder.unlimited())
+                .or(db, builder.unlimited(), || int_bound);
         let mut storage = builder.storage.borrow_mut();
 
         for (set, expected) in [(int_bound, false), (tautology, true)] {
             let set = set.diagram().unwrap();
             let mut counter = SolutionLimits::bounded(
-                SolutionBudget { visits: usize::MAX, paths: 0, ..SolutionBudget::default() },
+                SolutionBudget {
+                    visits: usize::MAX,
+                    paths: 0,
+                    ..SolutionBudget::default()
+                },
                 &ConstructionBudget::Unlimited,
             );
             assert_eq!(
@@ -10028,14 +10399,15 @@ mod tests {
             assert!(visits > 0);
 
             for (visits, expected_result) in [
-                (
-                    visits - 1,
-                    Err(ProjectionError::TraversalBudgetExceeded),
-                ),
+                (visits - 1, Err(ProjectionError::TraversalBudgetExceeded)),
                 (visits, Ok(expected)),
             ] {
                 let mut limits = SolutionLimits::bounded(
-                    SolutionBudget { visits, paths: 0, ..SolutionBudget::default() },
+                    SolutionBudget {
+                        visits,
+                        paths: 0,
+                        ..SolutionBudget::default()
+                    },
                     &ConstructionBudget::Unlimited,
                 );
                 assert_eq!(
@@ -10055,7 +10427,11 @@ mod tests {
 
         for (node, expected) in [(ALWAYS_TRUE, true), (ALWAYS_FALSE, false)] {
             let mut limits = SolutionLimits::bounded(
-                SolutionBudget { visits: 0, paths: 0, ..SolutionBudget::default() },
+                SolutionBudget {
+                    visits: 0,
+                    paths: 0,
+                    ..SolutionBudget::default()
+                },
                 &ConstructionBudget::Unlimited,
             );
             assert_eq!(
@@ -11784,7 +12160,8 @@ class E: ...
                                         db,
                                         &env,
                                         builder,
-                                        ConstraintProvenance::INFERRED, TypeVarSet::All,
+                                        ConstraintProvenance::INFERRED,
+                                        TypeVarSet::All,
                                         local,
                                         Type::TypeVar(caller),
                                     )
@@ -11794,7 +12171,7 @@ class E: ...
                                     &env,
                                     builder,
                                     TypeVarSet::from_typevars(db, [local]),
-                                    TypeVarSet::All
+                                    TypeVarSet::All,
                                 )
                         } else {
                             bound

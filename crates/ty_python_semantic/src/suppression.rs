@@ -1075,8 +1075,8 @@ mod tests {
                 "unused-type-ignore-comment",
             ),
             (
-                "value = 1 # ty: ignore[ignore-comment-unknown-rule, missing-rule]\n",
-                "ignore-comment-unknown-rule",
+                "value = 1 # ty: ignore[unknown-rule-in-ignore-comment, missing-rule]\n",
+                "unknown-rule-in-ignore-comment",
             ),
             (
                 "value = 1 # ty: ignore[invalid-ignore-comment] # ty: ignore[\n",

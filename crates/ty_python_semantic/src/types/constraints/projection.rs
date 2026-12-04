@@ -4,9 +4,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::ControlFlow;
 
 use super::{
-    ALWAYS_FALSE, ALWAYS_TRUE, CandidateSearch, CandidateSolutions,
-    CandidateTypeVarSolution, ConstructionBudget, UnspecializedTypeVarPolicy, ConstraintId, ConstraintProvenance, ConstraintSet, PathBoundSolution,
-    ReportDiagnostics, SolutionLimits, Solutions, TypeVarSolution,
+    ALWAYS_FALSE, ALWAYS_TRUE, CandidateSearch, CandidateSolutions, CandidateTypeVarSolution,
+    ConstraintId, ConstraintProvenance, ConstraintSet, ConstructionBudget, PathBoundSolution,
+    ReportDiagnostics, SolutionLimits, Solutions, TypeVarSolution, UnspecializedTypeVarPolicy,
 };
 use crate::types::typevar::TypeVarSet;
 use crate::types::{
@@ -68,7 +68,10 @@ pub(crate) struct ProjectionBudget {
 impl ProjectionBudget {
     #[cfg(test)]
     pub(crate) fn remaining_visits(&self) -> usize {
-        self.limits.traversal.expect("bounded projection").remaining_visits
+        self.limits
+            .traversal
+            .expect("bounded projection")
+            .remaining_visits
     }
 
     pub(crate) fn new(budget: SolutionBudget) -> Self {
@@ -169,7 +172,10 @@ impl<'db> CandidateSolutions<'db> {
         env: &ProgramEnvironment<'db>,
         limits: &mut SolutionLimits<'_>,
         type_budget: &mut ProjectionTypeBudget,
-        choose: impl FnMut(TypeVarVariance, &CandidateTypeVarSolution<'db>) -> Result<PathBoundSolution<'db>, ProjectionError>,
+        choose: impl FnMut(
+            TypeVarVariance,
+            &CandidateTypeVarSolution<'db>,
+        ) -> Result<PathBoundSolution<'db>, ProjectionError>,
     ) -> Result<Solutions<'db>, ProjectionError> {
         match self.try_solve_with(
             db,
@@ -249,14 +255,18 @@ impl<'db> ConstraintSet<'db, '_> {
         budget: SolutionBudget,
         construction: &ConstructionBudget,
         report_diagnostics: ReportDiagnostics,
-        choose: impl FnMut(TypeVarVariance, &CandidateTypeVarSolution<'db>) -> Result<PathBoundSolution<'db>, ProjectionError>,
+        choose: impl FnMut(
+            TypeVarVariance,
+            &CandidateTypeVarSolution<'db>,
+        ) -> Result<PathBoundSolution<'db>, ProjectionError>,
     ) -> Result<Solutions<'db>, ProjectionError> {
         let mut limits = SolutionLimits::bounded(budget, construction);
         let diagram = self.diagram()?;
         let mut type_budget = ProjectionTypeBudget::new(budget.type_terms);
         let search = CandidateSearch::All(report_diagnostics);
         if !matches!(construction, ConstructionBudget::Unlimited) || diagram.node.is_terminal() {
-            let candidates = self.path_bounds_with_limits(db, env, inferable, &mut limits, search)?;
+            let candidates =
+                self.path_bounds_with_limits(db, env, inferable, &mut limits, search)?;
             return candidates.solve_with_limits(db, env, &mut limits, &mut type_budget, choose);
         }
 
@@ -273,13 +283,24 @@ impl<'db> ConstraintSet<'db, '_> {
             Some(previous) if previous.key == key => previous,
             _ => {
                 let mut remaining = SolutionLimits::bounded(budget, &ConstructionBudget::Unlimited);
-                let candidates = self.path_bounds_with_limits(db, env, inferable, &mut remaining, search)?;
-                Box::new(CachedProjection { key, candidates, remaining })
+                let candidates =
+                    self.path_bounds_with_limits(db, env, inferable, &mut remaining, search)?;
+                Box::new(CachedProjection {
+                    key,
+                    candidates,
+                    remaining,
+                })
             }
         };
         // Charge witness selection as if the raw path collection had just run.
         let mut remaining = projection.remaining;
-        let result = projection.candidates.solve_with_limits(db, env, &mut remaining, &mut type_budget, choose);
+        let result = projection.candidates.solve_with_limits(
+            db,
+            env,
+            &mut remaining,
+            &mut type_budget,
+            choose,
+        );
         diagram.builder.storage.borrow_mut().last_projection = Some(projection);
         result
     }
@@ -306,7 +327,13 @@ impl<'db> ConstraintSet<'db, '_> {
         search: CandidateSearch,
     ) -> Result<CandidateSolutions<'db>, ProjectionError> {
         CandidateSolutions::compute_with_limits(
-            db, env, self, inferable, limits, UnspecializedTypeVarPolicy::Ignore, search,
+            db,
+            env,
+            self,
+            inferable,
+            limits,
+            UnspecializedTypeVarPolicy::Ignore,
+            search,
         )
     }
 
@@ -403,7 +430,9 @@ impl<'db> ConstraintSet<'db, '_> {
                 &path,
                 limits,
                 type_budget,
-                &mut |_, bound| CandidateSolutions::try_solve_with_preference(db, env, build, bound, true),
+                &mut |_, bound| {
+                    CandidateSolutions::try_solve_with_preference(db, env, build, bound, true)
+                },
             );
             let Some((solution, incomplete)) = (match solution {
                 ControlFlow::Continue(solution) => solution,
@@ -571,7 +600,9 @@ impl<'db> ConstraintSet<'db, '_> {
             CandidateSearch::All(report_diagnostics),
         )?;
         let mut choose = choose;
-        path_bounds.solve_with_limits(db, env, limits, type_budget, |variance, bound| Ok(choose(variance, bound)))
+        path_bounds.solve_with_limits(db, env, limits, type_budget, |variance, bound| {
+            Ok(choose(variance, bound))
+        })
     }
 
     /// Folds complete, correlated solutions without first allocating every solved path.

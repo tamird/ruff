@@ -26,11 +26,10 @@ use crate::types::typed_dict::TypedDictType;
 use crate::types::typevar::{BoundTypeVarInstance, TypeVarDomain};
 use crate::types::visitor::any_over_type_expanding_aliases;
 use crate::types::{
-    ApplyTypeMappingVisitor, CallableType, ClassBase, ClassLiteral,
-    ClassType, CycleDetector, IntersectionType, KnownBoundMethodType, KnownClass,
-    KnownInstanceType, LiteralValueTypeKind, MaterializationKind, MemberLookupPolicy,
-    PropertyInstanceType, ProtocolInstanceType, SubclassOfInner, SubclassOfType,
-    TypeVarBoundOrConstraints, UnionType, UpcastPolicy,
+    ApplyTypeMappingVisitor, CallableType, ClassBase, ClassLiteral, ClassType, CycleDetector,
+    IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueTypeKind,
+    MaterializationKind, MemberLookupPolicy, PropertyInstanceType, ProtocolInstanceType,
+    SubclassOfInner, SubclassOfType, TypeVarBoundOrConstraints, UnionType, UpcastPolicy,
 };
 use crate::{
     Db, Program,
@@ -1841,16 +1840,14 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                     .iter()
                     .map(|element| element.as_protocol_instance())
                     .collect::<Option<SmallVec<[_; 2]>>>()?;
-                Some(
-                    self.check_target_union_with(
-                        db,
-                        source,
-                        union,
-                        protocols.into_iter().map(|protocol| {
-                            self.check_type_satisfies_protocol(db, source, source, protocol)
-                        }),
-                    ),
-                )
+                Some(self.check_target_union_with(
+                    db,
+                    source,
+                    union,
+                    protocols.into_iter().map(|protocol| {
+                        self.check_type_satisfies_protocol(db, source, source, protocol)
+                    }),
+                ))
             }
             _ => None,
         }
@@ -3543,24 +3540,36 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 if !str_has_character_sequence_base(db, env) {
                     return self.check_type_pair(db, literal.fallback_instance(db, env), target);
                 }
-                self.check_sequence_literal(db, instance.class(db, env), KnownClass::Str, || {
-                    let chars: FxHashSet<char> = value.value(db).chars().collect();
+                self.check_sequence_literal(
+                    db,
+                    instance.class(db, env),
+                    KnownClass::Str,
+                    || {
+                        let chars: FxHashSet<char> = value.value(db).chars().collect();
 
-                    match chars.len() {
-                        0 => Type::Never,
-                        1 => Type::single_char_string_literal(db, *chars.iter().next().unwrap()),
-                        _ => {
-                            // Optimisation: since we know this union will only include string-literal types,
-                            // avoid eagerly creating string-literal types when unnecessary, and avoid going
-                            // via the union-builder.
-                            let union_elements: Box<[Type<'db>]> = chars
-                                .iter()
-                                .map(|c| Type::single_char_string_literal(db, *c))
-                                .collect();
-                            Type::Union(UnionType::new(db, union_elements, RecursivelyDefined::No))
+                        match chars.len() {
+                            0 => Type::Never,
+                            1 => {
+                                Type::single_char_string_literal(db, *chars.iter().next().unwrap())
+                            }
+                            _ => {
+                                // Optimisation: since we know this union will only include string-literal types,
+                                // avoid eagerly creating string-literal types when unnecessary, and avoid going
+                                // via the union-builder.
+                                let union_elements: Box<[Type<'db>]> = chars
+                                    .iter()
+                                    .map(|c| Type::single_char_string_literal(db, *c))
+                                    .collect();
+                                Type::Union(UnionType::new(
+                                    db,
+                                    union_elements,
+                                    RecursivelyDefined::No,
+                                ))
+                            }
                         }
-                    }
-                })
+                    },
+                    || self.check_type_pair(db, literal.fallback_instance(db, env), target),
+                )
             }
 
             (Type::LiteralValue(literal), _) if literal.is_string() => self.never(),
@@ -3570,23 +3579,33 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             (Type::LiteralValue(literal), Type::NominalInstance(instance))
                 if let Some(value) = literal.as_bytes() =>
             {
-                self.check_sequence_literal(db, instance.class(db, env), KnownClass::Bytes, || {
-                    let ints: FxHashSet<i64> = value
-                        .value(db)
-                        .iter()
-                        .map(|byte| i64::from(*byte))
-                        .collect();
+                self.check_sequence_literal(
+                    db,
+                    instance.class(db, env),
+                    KnownClass::Bytes,
+                    || {
+                        let ints: FxHashSet<i64> = value
+                            .value(db)
+                            .iter()
+                            .map(|byte| i64::from(*byte))
+                            .collect();
 
-                    match ints.len() {
-                        0 => Type::Never,
-                        1 => Type::int_literal(*ints.iter().next().unwrap()),
-                        _ => {
-                            let union_elements: Box<[Type<'db>]> =
-                                ints.iter().map(|int| Type::int_literal(*int)).collect();
-                            Type::Union(UnionType::new(db, union_elements, RecursivelyDefined::No))
+                        match ints.len() {
+                            0 => Type::Never,
+                            1 => Type::int_literal(*ints.iter().next().unwrap()),
+                            _ => {
+                                let union_elements: Box<[Type<'db>]> =
+                                    ints.iter().map(|int| Type::int_literal(*int)).collect();
+                                Type::Union(UnionType::new(
+                                    db,
+                                    union_elements,
+                                    RecursivelyDefined::No,
+                                ))
+                            }
                         }
-                    }
-                })
+                    },
+                    || self.never(),
+                )
             }
 
             (Type::LiteralValue(literal), _) if literal.is_bytes() => self.never(),
@@ -3843,6 +3862,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         target_class: ClassType<'db>,
         literal_class: KnownClass,
         element_type: impl FnOnce() -> Type<'db>,
+        fallback: impl FnOnce() -> ConstraintSet<'db, 'c>,
     ) -> ConstraintSet<'db, 'c> {
         let env = self.env;
         if target_class.is_known(db, literal_class) {
@@ -3856,7 +3876,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 .map(|class| class.class_literal(db))
                 .contains(&target_class.class_literal(db))
         {
-            return self.never();
+            return fallback();
         }
 
         KnownClass::Sequence

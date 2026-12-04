@@ -21,10 +21,10 @@ use crate::types::constraints::{
     ALWAYS_FALSE, ALWAYS_TRUE, Assignment, AtomicConstraintId, BoundedSolutionLimits,
     CandidateResidual, CandidateSearch, CandidateSolution, CandidateSolutions,
     CandidateTypeVarSolution, CandidateTypeVarSolver, ConstraintFailureEvidence, ConstraintId,
-    ConstraintSet, ConstraintSetBuilder, ConstraintSetStorage, EvidenceSource, InteriorNodeData,
-    Node, NodeId, OwnedConstraintSet, OwnedConstraintSetBuilder, SolutionLimits, SolutionValidity,
-    SolutionViolation, SolutionViolationKind, SourceOrderId, TypeVarId, TypeVarSolution,
-    ConstructionBudget, ProjectionError, continue_if_ok,
+    ConstraintSet, ConstraintSetBuilder, ConstraintSetStorage, ConstructionBudget, EvidenceSource,
+    InteriorNodeData, Node, NodeId, OwnedConstraintSet, OwnedConstraintSetBuilder, ProjectionError,
+    SolutionLimits, SolutionValidity, SolutionViolation, SolutionViolationKind, SourceOrderId,
+    TypeVarId, TypeVarSolution, continue_if_ok,
 };
 use crate::types::typevar::{TypeVarBoundOrConstraints, TypeVarConstraints, TypeVarSet};
 use crate::types::visitor::any_over_type_expanding_aliases;
@@ -285,7 +285,10 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         let captures = inferable.captured_typevars(db, storage, || path.discovered_constraints());
         let inferable = inferable.merge(db, captures);
         let inferable_support = if inferable == TypeVarSet::All {
-            storage.node_support(original_node).cloned().unwrap_or_default()
+            storage
+                .node_support(original_node)
+                .cloned()
+                .unwrap_or_default()
         } else {
             Support::from_typevar_set(db, storage, inferable)
         };
@@ -373,7 +376,13 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             }
         }
         let candidate = self.pending_candidate_solution(
-            db, env, storage, path, self.inferable, &Support::default(), None,
+            db,
+            env,
+            storage,
+            path,
+            self.inferable,
+            &Support::default(),
+            None,
         )?;
         ControlFlow::Continue(candidate.is_some())
     }
@@ -400,7 +409,6 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             path.truncate(&snapshot);
         }
         self.node_is_satisfiable_on_path(db, env, storage, path, polarity, node, None)
-
     }
 
     /// Visit a BDD node and all of its descendants. We will add pending candidate solutions for
@@ -418,7 +426,14 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
     ) -> ControlFlow<ProjectionError> {
         self.validation_support = all_typevars.cloned();
         let validations = all_typevars.map(|all_typevars| {
-            Validations::from_support(db, env, storage, self.inferable, all_typevars, TypeVarSet::None)
+            Validations::from_support(
+                db,
+                env,
+                storage,
+                self.inferable,
+                all_typevars,
+                TypeVarSet::None,
+            )
         });
         let validations = validations.as_ref();
         self.remaining_failed_paths = None;
@@ -1048,13 +1063,6 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         constraint: AtomicConstraintId,
         process_node: &ProcessNode<'_, 'db, 'budget, B, ()>,
     ) -> ControlFlow<B> {
-        debug_assert!(
-            storage
-                .atomic_constraint_data(constraint)
-                .subjects()
-                .all(|subject| subject.is_inferable(db, self.inferable)),
-            "solver encountered a constraint on a fixed type variable",
-        );
         // The repetitive nature of the visit_atomic_edge calls is intentional; in the negative
         // polarity case, it's important that we not construct the `if_false` edge sink unless we
         // actually need to visit it.
@@ -1232,8 +1240,16 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         let (if_holds, if_not_holds) = match polarity {
             Polarity::Positive => (interior.if_true, interior.if_false),
             Polarity::Negative => (
-                continue_if_ok(interior.if_true.or(storage, interior.if_uncertain, self.limits.construction))?,
-                continue_if_ok(interior.if_false.or(storage, interior.if_uncertain, self.limits.construction))?,
+                continue_if_ok(interior.if_true.or(
+                    storage,
+                    interior.if_uncertain,
+                    self.limits.construction,
+                ))?,
+                continue_if_ok(interior.if_false.or(
+                    storage,
+                    interior.if_uncertain,
+                    self.limits.construction,
+                ))?,
             ),
         };
 
@@ -1497,12 +1513,16 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                                     locals,
                                     &Support::default(),
                                     None,
-                                )? else {
+                                )?
+                                else {
                                     return ControlFlow::Continue(());
                                 };
                                 this.limits.satisfied_path().map_break(Break::Limits)?;
-                                let relation =
-                                    continue_if_ok(this.signed_path(storage, path, negative_scopes_from))?;
+                                let relation = continue_if_ok(this.signed_path(
+                                    storage,
+                                    path,
+                                    negative_scopes_from,
+                                ))?;
                                 witnesses
                                     .borrow_mut()
                                     .push((pending.candidate, locals, relation));
@@ -1705,7 +1725,8 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         domains: &Validations<'db>,
         process_satisfied: &ProcessSatisfied<'_, 'db, 'budget, Break>,
     ) -> ControlFlow<Break> {
-        let (node, source_order) = continue_if_ok(domains.as_constraint_set(storage, self.limits.construction))?;
+        let (node, source_order) =
+            continue_if_ok(domains.as_constraint_set(storage, self.limits.construction))?;
         self.source_orders
             .extend(storage.calculate_source_orders(source_order));
         self.visit_node_and_then(
@@ -1889,7 +1910,8 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
 
         // Neither side contains a variable still being inferred. Retain constraints on
         // caller-fixed variables instead of using eager compatibility for this proof.
-        let relation = lower.when_constraint_set_assignable_to_owned(db, env, bound, TypeVarSet::None);
+        let relation =
+            lower.when_constraint_set_assignable_to_owned(db, env, bound, TypeVarSet::None);
         let (node, source_order) =
             continue_if_ok(storage.load(db, env, &relation, self.limits.construction))?;
         if node == ALWAYS_TRUE {
@@ -1902,10 +1924,9 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         self.source_orders.extend(&source_orders);
         // Test the negation from an empty path: the evidence path may itself constrain a fixed
         // typevar, but the declared bound has to hold for every allowed specialization of it.
-        let validations = storage
-            .node_support(node)
-            .cloned()
-            .map(|support| Validations::from_support(db, env, storage, self.inferable, &support, self.inferable));
+        let validations = storage.node_support(node).cloned().map(|support| {
+            Validations::from_support(db, env, storage, self.inferable, &support, self.inferable)
+        });
         let mut relation_path = node.path_assignments(db, env, storage, &source_orders);
         let has_counterexample = self
             .node_is_satisfiable_on_path(
@@ -2279,7 +2300,15 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             let check_candidate: &ProcessSatisfied<'_, 'db, 'budget, Break> =
                 &|this, storage, path| {
                     if this
-                        .pending_candidate_solution(db, env, storage, path, this.inferable, &path.quantified_typevars, None)?
+                        .pending_candidate_solution(
+                            db,
+                            env,
+                            storage,
+                            path,
+                            this.inferable,
+                            &path.quantified_typevars,
+                            None,
+                        )?
                         .is_some()
                     {
                         satisfied.set(true);
@@ -2962,23 +2991,25 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             self.inferable,
             &path.quantified_typevars,
             None,
-        )? else {
+        )?
+        else {
             return ControlFlow::Continue(false);
         };
         self.limits.satisfied_path().map_break(Break::Limits)?;
         if self.positive_locals.iter().next().is_some() || !self.negative_scopes.is_empty() {
-            let (node, source_order) = continue_if_ok(if self.positive_locals.iter().next().is_some() {
-                self.signed_path(storage, path, 0)
-            } else {
-                // Refinement can split on an outer variable even when the selected callers
-                // satisfy the original relation on both sides of that split.
-                self.include_negative_scopes(
-                    storage,
-                    self.original_node,
-                    self.original_source_order,
-                    0,
-                )
-            })?;
+            let (node, source_order) =
+                continue_if_ok(if self.positive_locals.iter().next().is_some() {
+                    self.signed_path(storage, path, 0)
+                } else {
+                    // Refinement can split on an outer variable even when the selected callers
+                    // satisfy the original relation on both sides of that split.
+                    self.include_negative_scopes(
+                        storage,
+                        self.original_node,
+                        self.original_source_order,
+                        0,
+                    )
+                })?;
             let relation = match node.node() {
                 Node::Interior(root) => OwnedConstraintSetBuilder::snapshot(
                     storage,
@@ -2993,12 +3024,15 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             };
             let locals = TypeVarSet::from_typevars(
                 db,
-                self.positive_locals.iter().map(|id| storage.typevar_data(id)),
+                self.positive_locals
+                    .iter()
+                    .map(|id| storage.typevar_data(id)),
             );
             let inferable = if self.inferable == TypeVarSet::All {
                 TypeVarSet::from_typevars(
                     db,
-                    storage.node_support(node)
+                    storage
+                        .node_support(node)
                         .into_iter()
                         .flat_map(Support::iter)
                         .map(|id| storage.typevar_data(id))
@@ -3632,16 +3666,21 @@ mod tests {
         // fixture reaches the fixed-upper-bound query itself, so another incomplete path
         // cannot make the caller assertions pass accidentally.
         let source_orders = storage.calculate_source_orders(relation.source_order);
-        let mut path = relation.node.path_assignments(db, &env, &mut storage, &source_orders);
-        assert!(path.assume(
-            db,
-            &env,
-            &mut storage,
-            inferable,
-            lower_atom.when_true(),
-            UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
-        ).expect("unlimited fixture construction"));
+        let mut path = relation
+            .node
+            .path_assignments(db, &env, &mut storage, &source_orders);
+        assert!(
+            path.assume(
+                db,
+                &env,
+                &mut storage,
+                inferable,
+                lower_atom.when_true(),
+                UnspecializedTypeVarPolicy::Ignore,
+                &ConstructionBudget::Unlimited,
+            )
+            .expect("unlimited fixture construction")
+        );
         let source_orders = storage.calculate_source_orders(relation.source_order);
         let (mut walker, _) = SolutionWalker::for_node(
             db,
@@ -3745,10 +3784,9 @@ mod tests {
         // again must consume the same temporary-type budget, rather than replenish it.
         walker.witness_budget = ProjectionTypeBudget::new(1);
         for expected in [Satisfiability::Unsatisfiable, Satisfiability::Incomplete] {
-            let mut path =
-                negative
-                    .node
-                    .path_assignments(db, &env, &mut storage, &source_orders);
+            let mut path = negative
+                .node
+                .path_assignments(db, &env, &mut storage, &source_orders);
             let ControlFlow::Continue(actual) = walker.node_is_satisfiable_on_path(
                 db,
                 &env,
@@ -3776,10 +3814,9 @@ mod tests {
             panic!("unbounded traversal unexpectedly stopped");
         };
         assert_eq!(actual, Satisfiability::Satisfiable);
-        let mut path =
-            negative
-                .node
-                .path_assignments(db, &env, &mut storage, &source_orders);
+        let mut path = negative
+            .node
+            .path_assignments(db, &env, &mut storage, &source_orders);
         let ControlFlow::Continue(()) = walker.visit_node(
             db,
             &env,

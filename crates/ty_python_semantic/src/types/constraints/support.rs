@@ -9,8 +9,7 @@ use std::ops::{BitOrAssign, ControlFlow, Sub};
 
 use crate::types::constraints::{
     Constraint, ConstraintId, ConstraintSetStorage, NodeId, SolutionLimits, TypeVarId,
-    projection::ProjectionError,
-    solutions::Validations,
+    projection::ProjectionError, solutions::Validations,
 };
 use crate::types::typevar::TypeVarSet;
 use crate::{Db, ProgramEnvironment};
@@ -38,9 +37,15 @@ impl Support {
         constraints: impl Iterator<Item = ConstraintId> + Clone,
     ) -> bool {
         let typevar_count = storage.typevars.len()
-            + storage.compacted.as_ref().map_or(0, |inner| inner.typevars.len());
+            + storage
+                .compacted
+                .as_ref()
+                .map_or(0, |inner| inner.typevars.len());
         loop {
-            let support_len = self.iter_chunks().map(|chunk| chunk.count_ones() as usize).sum::<usize>();
+            let support_len = self
+                .iter_chunks()
+                .map(|chunk| chunk.count_ones() as usize)
+                .sum::<usize>();
             if support_len == typevar_count {
                 return true;
             }

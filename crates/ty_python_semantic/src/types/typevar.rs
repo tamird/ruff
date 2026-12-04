@@ -1731,7 +1731,10 @@ impl<'db> BoundTypeVarInstance<'db> {
                 // typevar itself belongs to another context.
                 let freshened = self.freshen_with_mapping(db, identity, type_mapping, visitor);
                 Type::TypeVar(self.update_domain_after_mapping(
-                    db, freshened, type_mapping, visitor,
+                    db,
+                    freshened,
+                    type_mapping,
+                    visitor,
                 ))
             }),
             TypeMapping::Promote(..)
@@ -2196,6 +2199,7 @@ impl<'db> BoundTypeVarIdentity<'db> {
 
     fn binder_without_offset(mut self) -> Self {
         self.freshness = TypeVarNonce::NONE;
+        self.canonical_domain = None;
         self.binder()
     }
 

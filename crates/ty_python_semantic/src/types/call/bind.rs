@@ -39,7 +39,6 @@ use crate::place::{DefinedPlace, Definedness, Place, PlaceAndQualifiers};
 use crate::provided::{ProvidedGetattrPresence, ProvidedGetattrResult};
 use crate::subscript::PyIndex;
 use crate::types::DictionaryItemKind;
-use crate::types::{ProgramEnvironment, TypePair};
 use crate::types::call::arguments::{
     CallArgument, CallArgumentExpansions, Expansion, KeywordArgument, VariadicArgument,
 };
@@ -48,8 +47,8 @@ use crate::types::constraints::projection::{ProjectionTypeBudget, SolutionBudget
 use crate::types::constraints::resolution::SolutionType;
 use crate::types::constraints::{
     CandidateSolutions, CandidateTypeVarSolution, ConstraintFailureEvidence, ConstraintProvenance,
-    ConstraintSet, ConstraintSetBuilder, Construction, ConstructionBudget, OwnedConstraintSet, OrderedConstraintSetKey, PathBoundSolution,
-    ReportDiagnostics, SolutionPaths, Solutions,
+    ConstraintSet, ConstraintSetBuilder, Construction, ConstructionBudget, OrderedConstraintSetKey,
+    OwnedConstraintSet, PathBoundSolution, ReportDiagnostics, SolutionPaths, Solutions,
 };
 use crate::types::context::LintDiagnosticGuardBuilder;
 use crate::types::cyclic::PairVisitor;
@@ -67,9 +66,9 @@ use crate::types::function::{
     OverloadLiteral,
 };
 use crate::types::generics::{
-    ApplySpecialization, GenericContext, Specialization, SpecializationBuilder, SpecializationError, TypeVarInference,
-    TypeVarInferenceFallback, TypeVarInferenceSolutions, TypeVarProjection,
-    walk_specialization_types,
+    ApplySpecialization, GenericContext, Specialization, SpecializationBuilder,
+    SpecializationError, TypeVarInference, TypeVarInferenceFallback, TypeVarInferenceSolutions,
+    TypeVarProjection, walk_specialization_types,
 };
 use crate::types::infer::{TypeContextKind, original_class_type};
 use crate::types::known_instance::{
@@ -87,7 +86,8 @@ use crate::types::typed_dict::{
     extract_unpacked_typed_dict_from_value_type,
 };
 use crate::types::typevar::{
-    BoundTypeVarIdentity, TypeVarDomain, TypeVarFreshening, TypeVarKind, TypeVarNonceGenerator, TypeVarSet,
+    BoundTypeVarIdentity, TypeVarDomain, TypeVarFreshening, TypeVarKind, TypeVarNonceGenerator,
+    TypeVarSet,
 };
 use crate::types::variance::VarianceInferable;
 use crate::types::visitor::{
@@ -104,6 +104,7 @@ use crate::types::{
     TypeVarVariance, UnionAccumulator, UnionBuilder, UnionType, WrapperDescriptorKind, enums,
     factory_name_literal, is_known_class_method, is_property_method, list_members,
 };
+use crate::types::{ProgramEnvironment, TypePair};
 use crate::{DisplaySettings, FxOrderSet};
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span, SubDiagnostic, SubDiagnosticSeverity};
 use ruff_python_ast::{self as ast, AnyNodeRef, ArgOrKeyword, PythonVersion};
@@ -6592,7 +6593,9 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
                 let Some(name) = parameter.keyword_name() else {
                     continue;
                 };
-                if self.parameter_info[parameter_index].contains(ParameterInfo::SKIP_UNKNOWN_KEYWORDS) {
+                if self.parameter_info[parameter_index]
+                    .contains(ParameterInfo::SKIP_UNKNOWN_KEYWORDS)
+                {
                     continue;
                 }
                 let argument_type = match keys.get(name) {
@@ -6782,7 +6785,8 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
                 continue;
             }
             let param = &self.parameters[index];
-            let required_keyword = required_keyword.filter(|(capture_index, _)| *capture_index == index);
+            let required_keyword =
+                required_keyword.filter(|(capture_index, _)| *capture_index == index);
             if paramspec.is_none()
                 && required_keyword.is_none()
                 && (param.is_variadic() || param.is_keyword_variadic())
@@ -7825,6 +7829,19 @@ impl<'a, 'db> CallInference<'a, 'db> {
     /// This method also returns a flag indicating whether the call arguments were validated against
     /// the relevant specializations. If it is `false`, the caller must validate the arguments
     /// against the merged specialization and report any relevant diagnostics.
+    fn deferred_return_for_inference(&self, inference: TypeVarInference<'db>) -> Option<Type<'db>> {
+        if self.has_binding_errors {
+            return None;
+        }
+        inference.deferred_return_type(
+            self.db,
+            self.env,
+            self.return_ty,
+            self.argument_relations()
+                .map(|relation| (relation.declared_type, relation.argument_type)),
+        )
+    }
+
     fn select_return_type(
         &self,
         inference: TypeVarInference<'db>,
@@ -7834,14 +7851,7 @@ impl<'a, 'db> CallInference<'a, 'db> {
         let env = self.env;
 
         if allow_deferred_return
-            && !self.has_binding_errors
-            && let Some(return_ty) = inference.deferred_return_type(
-                db,
-                env,
-                self.return_ty,
-                self.argument_relations()
-                    .map(|relation| (relation.declared_type, relation.argument_type)),
-            )
+            && let Some(return_ty) = self.deferred_return_for_inference(inference)
         {
             return (return_ty, false);
         }
@@ -8218,17 +8228,21 @@ impl<'a, 'db> CallInference<'a, 'db> {
         let mut prefix = Vec::with_capacity(contributions.len() + 1);
         prefix.push(Some(identity));
         for contribution in &contributions {
-            let next =
-                prefix.last().copied().flatten().zip(*contribution).map(
-                    |(mut before, contribution)| before.intersect(db, constraints.unlimited(), contribution),
-                );
+            let next = prefix.last().copied().flatten().zip(*contribution).map(
+                |(mut before, contribution)| {
+                    before.intersect(db, constraints.unlimited(), contribution)
+                },
+            );
             prefix.push(next);
         }
         let mut suffix = vec![Some(identity); contributions.len() + 1];
         for index in (0..contributions.len()).rev() {
-            suffix[index] = contributions[index]
-                .zip(suffix[index + 1])
-                .map(|(mut contribution, after)| contribution.intersect(db, constraints.unlimited(), after));
+            suffix[index] =
+                contributions[index]
+                    .zip(suffix[index + 1])
+                    .map(|(mut contribution, after)| {
+                        contribution.intersect(db, constraints.unlimited(), after)
+                    });
         }
         Some(PreparedArgumentEvidence {
             prefix,
@@ -8422,10 +8436,14 @@ impl<'a, 'db> CallInference<'a, 'db> {
                         None => break,
                         Some(GenericSolution::Retry) => continue,
                         Some(GenericSolution::Merged(inference, selected)) => {
-                            (inference, selected, false)
+                            let return_ty = self
+                                .deferred_return_for_inference(inference)
+                                .unwrap_or(selected);
+                            (inference, return_ty, false)
                         }
                         Some(GenericSolution::Alternatives(inference, context)) => {
-                            let Ok(solution) = self.validate_return_type(inference, context, true) else {
+                            let Ok(solution) = self.validate_return_type(inference, context, true)
+                            else {
                                 continue;
                             };
                             solution
@@ -8882,31 +8900,31 @@ impl<'a, 'db> CallInference<'a, 'db> {
 
                 let mut variance_in_return = TypeVarVariance::Bivariant;
 
-            // Find all occurrences of the type variable in the return type.
-            return_ty.visit_specialization(db, env, |ty, variance| {
-                let occurrence = match ty {
-                    Type::TypeVar(other) => {
-                        if other != typevar {
-                            return;
+                // Find all occurrences of the type variable in the return type.
+                return_ty.visit_specialization(db, env, |ty, variance| {
+                    let occurrence = match ty {
+                        Type::TypeVar(other) => {
+                            if other != typevar {
+                                return;
+                            }
+                            variance
                         }
-                        variance
-                    }
-                    Type::ProtocolInstance(protocol) => {
-                        if protocol.class_origin(db).is_some() {
-                            return;
+                        Type::ProtocolInstance(protocol) => {
+                            if protocol.class_origin(db).is_some() {
+                                return;
+                            }
+                            // Synthesized interfaces have no class specialization for the
+                            // visitor to follow. Their fields contribute structural variance.
+                            variance.compose_thunk(|| {
+                                protocol
+                                    .variance_of(db, env, typevar.identity(db))
+                                    .evaluate(db)
+                            })
                         }
-                        // Synthesized interfaces have no class specialization for the
-                        // visitor to follow. Their fields contribute structural variance.
-                        variance.compose_thunk(|| {
-                            protocol
-                                .variance_of(db, env, typevar.identity(db))
-                                .evaluate(db)
-                        })
-                    }
-                    _ => return,
-                };
-                variance_in_return = variance_in_return.join(occurrence);
-            });
+                        _ => return,
+                    };
+                    variance_in_return = variance_in_return.join(occurrence);
+                });
 
                 // Promotion is only useful if the type variable is in non-covariant position
                 // in the return type.
@@ -11745,14 +11763,23 @@ impl<'db> Binding<'db> {
         let inference = restricted.infer(constraints).inference?;
         let valid = restricted.accepts_arguments(inference.merged_specialization(db));
         let initial = self
-            .argument_type_context_specialization(db, env, None, constraints, tcx, CheckTypesMode::Provisional)
+            .argument_type_context_specialization(
+                db,
+                env,
+                None,
+                constraints,
+                tcx,
+                CheckTypesMode::Provisional,
+            )
             .specialization;
         let specialization = inference.merged_specialization_with(db, |var, inferred| {
             let projection = if !ambiguous.contains(&var) {
                 ordinary.get(db, var)
             } else {
                 initial.get(db, var).map(|expected| {
-                    if valid && (expected.is_dynamic() || expected.has_unspecialized_type_var(db, env)) {
+                    if valid
+                        && (expected.is_dynamic() || expected.has_unspecialized_type_var(db, env))
+                    {
                         inferred.unwrap_or(expected)
                     } else {
                         expected

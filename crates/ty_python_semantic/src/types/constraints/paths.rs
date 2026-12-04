@@ -20,8 +20,8 @@ use crate::types::constraints::variables::AtomicConstraint::{
 };
 use crate::types::constraints::variables::{AtomicConstraint, UnspecializedTypeVarPolicy};
 use crate::types::constraints::{
-    Assignment, AtomicConstraintId, ConstraintSetStorage, ConstructionBudget, Node, NodeId, PathVisitor, ProjectionError,
-    SourceOrderId, TypeVarId, continue_if_ok,
+    Assignment, AtomicConstraintId, ConstraintSetStorage, ConstructionBudget, Node, NodeId,
+    PathVisitor, ProjectionError, SourceOrderId, TypeVarId, continue_if_ok,
 };
 use crate::types::typevar::TypeVarSet;
 use crate::{Db, FxIndexMap, FxIndexSet, ProgramEnvironment};
@@ -322,7 +322,9 @@ impl PathAssignments {
             }
             // A negative conclusion `a ∧ b → ¬c` is encoded as `a ∧ b ∧ c → false`.
             Sequent::TripleImpossibility { negated_post, .. } => Some(negated_post),
-            Sequent::SingleTautology { .. } | Sequent::PairImpossibility { .. } | Sequent::PairRelation { .. } => None,
+            Sequent::SingleTautology { .. }
+            | Sequent::PairImpossibility { .. }
+            | Sequent::PairRelation { .. } => None,
         })
     }
 
@@ -364,7 +366,15 @@ impl PathAssignments {
                         let subtree = if found_conflict {
                             visitor.visit_impossible(db, storage, path)
                         } else {
-                            path.visit(db, env, storage, inferable, interior.if_true, visitor, construction)
+                            path.visit(
+                                db,
+                                env,
+                                storage,
+                                inferable,
+                                interior.if_true,
+                                visitor,
+                                construction,
+                            )
                         };
                         match subtree {
                             ControlFlow::Continue(subtree) => visitor.visit_edge(
@@ -392,7 +402,15 @@ impl PathAssignments {
                         let subtree = if found_conflict {
                             visitor.visit_impossible(db, storage, path)
                         } else {
-                            path.visit(db, env, storage, inferable, interior.if_uncertain, visitor, construction)
+                            path.visit(
+                                db,
+                                env,
+                                storage,
+                                inferable,
+                                interior.if_uncertain,
+                                visitor,
+                                construction,
+                            )
                         };
                         match subtree {
                             ControlFlow::Continue(subtree) => visitor.visit_edge(
@@ -420,7 +438,15 @@ impl PathAssignments {
                         let subtree = if found_conflict {
                             visitor.visit_impossible(db, storage, path)
                         } else {
-                            path.visit(db, env, storage, inferable, interior.if_false, visitor, construction)
+                            path.visit(
+                                db,
+                                env,
+                                storage,
+                                inferable,
+                                interior.if_false,
+                                visitor,
+                                construction,
+                            )
                         };
                         match subtree {
                             ControlFlow::Continue(subtree) => visitor.visit_edge(
@@ -743,7 +769,13 @@ impl PathAssignments {
                         let ante2 = storage.intern_atomic_constraint(db, env, ante2.constraint(db));
                         add_antecedent(storage, ante1.when_true());
                         add_antecedent(storage, ante2.when_true());
-                        let post = storage.load_with_provenance(db, env, post, Some(*provenance), construction)?;
+                        let post = storage.load_with_provenance(
+                            db,
+                            env,
+                            post,
+                            Some(*provenance),
+                            construction,
+                        )?;
                         let (ante1_depth, _) =
                             storage.cached_constraint_bound_depth(db, env, ante1);
                         let (ante2_depth, _) =
@@ -1172,8 +1204,15 @@ impl PathAssignments {
             .sequent_antecedents
             .get(&representative)
             .map_or(0, Vec::len);
-        self.discover_constraint(db, env, storage, inferable, assignment.constraint(), construction)
-            .map_err(PathAssignmentError::Projection)?;
+        self.discover_constraint(
+            db,
+            env,
+            storage,
+            inferable,
+            assignment.constraint(),
+            construction,
+        )
+        .map_err(PathAssignmentError::Projection)?;
         let sequents_len = self.sequents.len();
 
         // Previously discovered sequents can only start firing if the assignment that we just
@@ -1496,7 +1535,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 t,
                 integer,
             ),
@@ -1504,7 +1544,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 t,
                 integer,
             ),
@@ -1512,7 +1553,8 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 t,
                 u,
             ),
@@ -1520,14 +1562,20 @@ mod tests {
                 db,
                 &env,
                 builder.unlimited(),
-                ConstraintProvenance::INFERRED, TypeVarSet::All,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
                 t,
                 u,
             ),
         ];
         let different = [
             create_constraint(db, builder.unlimited(), t, KnownClass::Str),
-            create_constraint(db, builder.unlimited(), create_typevar(db, "V"), KnownClass::Int),
+            create_constraint(
+                db,
+                builder.unlimited(),
+                create_typevar(db, "V"),
+                KnownClass::Int,
+            ),
         ];
         let mut storage = builder.storage.borrow_mut();
         let different = different.map(|set| {
@@ -1557,63 +1605,76 @@ mod tests {
                         db,
                         &env,
                         &mut storage,
-                        TypeVarSet::All, first.when_true(),
+                        TypeVarSet::All,
+                        first.when_true(),
                         UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                        &ConstructionBudget::Unlimited,
                         |storage, path, _, conflict| {
                             assert!(!conflict);
                             // Truth agrees across provenance, but a declaration alone must not become
                             // new inference evidence.
-                            assert_eq!(path.assignments.contains_key(&second.when_true()), first == second);
+                            assert_eq!(
+                                path.assignments.contains_key(&second.when_true()),
+                                first == second
+                            );
                             for other in different {
                                 path.walk_edge(
                                     db,
                                     &env,
                                     storage,
-                                    TypeVarSet::All, other.when_false(),
+                                    TypeVarSet::All,
+                                    other.when_false(),
                                     UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                                    &ConstructionBudget::Unlimited,
                                     |_, _, _, conflict| {
                                         assert!(!conflict);
                                     },
-                                ).unwrap();
+                                )
+                                .unwrap();
                             }
                             path.walk_edge(
                                 db,
                                 &env,
                                 storage,
-                                TypeVarSet::All, second.when_false(),
+                                TypeVarSet::All,
+                                second.when_false(),
                                 UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                                &ConstructionBudget::Unlimited,
                                 |_, _, _, conflict| {
                                     assert!(conflict);
                                 },
-                            ).unwrap();
+                            )
+                            .unwrap();
                         },
-                    ).unwrap();
+                    )
+                    .unwrap();
                     // Leaving the positive branch removes the conflicting assignment.
                     path.walk_edge(
                         db,
                         &env,
                         &mut storage,
-                        TypeVarSet::All, second.when_false(),
+                        TypeVarSet::All,
+                        second.when_false(),
                         UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                        &ConstructionBudget::Unlimited,
                         |storage, path, _, conflict| {
                             assert!(!conflict);
                             path.walk_edge(
                                 db,
                                 &env,
                                 storage,
-                                TypeVarSet::All, first.when_true(),
+                                TypeVarSet::All,
+                                first.when_true(),
                                 UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                                &ConstructionBudget::Unlimited,
                                 |_, _, _, conflict| {
                                     assert!(conflict);
                                 },
-                            ).unwrap();
+                            )
+                            .unwrap();
                         },
-                    ).unwrap();
+                    )
+                    .unwrap();
                 }
             }
         }
@@ -1631,7 +1692,8 @@ mod tests {
             db,
             &env,
             builder.unlimited(),
-            ConstraintProvenance::INFERRED, TypeVarSet::All,
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
             t,
             KnownClass::Str.to_instance(db, &env),
         );
@@ -1649,7 +1711,8 @@ mod tests {
             db,
             &env,
             &mut storage,
-            TypeVarSet::All, exact.when_true(),
+            TypeVarSet::All,
+            exact.when_true(),
             UnspecializedTypeVarPolicy::Ignore,
             &ConstructionBudget::Unlimited,
             |storage, path, _, conflict| {
@@ -1660,34 +1723,41 @@ mod tests {
                     db,
                     &env,
                     storage,
-                    TypeVarSet::All, lower.when_true(),
+                    TypeVarSet::All,
+                    lower.when_true(),
                     UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                    &ConstructionBudget::Unlimited,
                     |_, _, _, conflict| {
                         assert!(!conflict);
                     },
-                ).unwrap();
+                )
+                .unwrap();
                 path.walk_edge(
                     db,
                     &env,
                     storage,
-                    TypeVarSet::All, lower.when_false(),
+                    TypeVarSet::All,
+                    lower.when_false(),
                     UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                    &ConstructionBudget::Unlimited,
                     |_, _, _, conflict| assert!(conflict),
-                ).unwrap();
+                )
+                .unwrap();
             },
-        ).unwrap();
+        )
+        .unwrap();
         // Without the antecedent, the same negative edge is satisfiable.
         path.walk_edge(
             db,
             &env,
             &mut storage,
-            TypeVarSet::All, lower.when_false(),
+            TypeVarSet::All,
+            lower.when_false(),
             UnspecializedTypeVarPolicy::Ignore,
             &ConstructionBudget::Unlimited,
             |_, _, _, conflict| assert!(!conflict),
-        ).unwrap();
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1696,9 +1766,24 @@ mod tests {
         let db = &db;
         let env = db.program_environment();
         let builder = ConstraintSetBuilder::new();
-        let left = create_constraint(db, builder.unlimited(), create_typevar(db, "T"), KnownClass::Int);
-        let right = create_constraint(db, builder.unlimited(), create_typevar(db, "U"), KnownClass::Str);
-        let post = create_constraint(db, builder.unlimited(), create_typevar(db, "V"), KnownClass::Bytes);
+        let left = create_constraint(
+            db,
+            builder.unlimited(),
+            create_typevar(db, "T"),
+            KnownClass::Int,
+        );
+        let right = create_constraint(
+            db,
+            builder.unlimited(),
+            create_typevar(db, "U"),
+            KnownClass::Str,
+        );
+        let post = create_constraint(
+            db,
+            builder.unlimited(),
+            create_typevar(db, "V"),
+            KnownClass::Bytes,
+        );
         let mut storage = builder.storage.borrow_mut();
         let [left, right, post] = [left, right, post].map(|set| {
             storage
@@ -1725,7 +1810,8 @@ mod tests {
             db,
             &env,
             &mut storage,
-            TypeVarSet::All, left.when_true(),
+            TypeVarSet::All,
+            left.when_true(),
             UnspecializedTypeVarPolicy::Ignore,
             &ConstructionBudget::Unlimited,
             |storage, path, _, conflict| {
@@ -1734,53 +1820,70 @@ mod tests {
                     db,
                     &env,
                     storage,
-                    TypeVarSet::All, right.when_true(),
+                    TypeVarSet::All,
+                    right.when_true(),
                     UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                    &ConstructionBudget::Unlimited,
                     |storage, path, _, conflict| {
                         assert!(!conflict);
                         path.walk_edge(
                             db,
                             &env,
                             storage,
-                            TypeVarSet::All, post.when_true(),
+                            TypeVarSet::All,
+                            post.when_true(),
                             UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                            &ConstructionBudget::Unlimited,
                             |storage, path, _, conflict| {
                                 assert!(!conflict);
-                                path.add_sequents(db, &env, storage, &map, &ConstructionBudget::Unlimited).unwrap();
+                                path.add_sequents(
+                                    db,
+                                    &env,
+                                    storage,
+                                    &map,
+                                    &ConstructionBudget::Unlimited,
+                                )
+                                .unwrap();
                             },
-                        ).unwrap();
+                        )
+                        .unwrap();
                         path.walk_edge(
                             db,
                             &env,
                             storage,
-                            TypeVarSet::All, post.when_false(),
+                            TypeVarSet::All,
+                            post.when_false(),
                             UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                            &ConstructionBudget::Unlimited,
                             |_, _, _, conflict| assert!(conflict),
-                        ).unwrap();
+                        )
+                        .unwrap();
                     },
-                ).unwrap();
+                )
+                .unwrap();
                 // Removing either antecedent makes the negative consequence satisfiable.
                 path.walk_edge(
                     db,
                     &env,
                     storage,
-                    TypeVarSet::All, post.when_false(),
+                    TypeVarSet::All,
+                    post.when_false(),
                     UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                    &ConstructionBudget::Unlimited,
                     |_, _, _, conflict| {
                         assert!(!conflict);
                     },
-                ).unwrap();
+                )
+                .unwrap();
             },
-        ).unwrap();
+        )
+        .unwrap();
         path.walk_edge(
             db,
             &env,
             &mut storage,
-            TypeVarSet::All, right.when_true(),
+            TypeVarSet::All,
+            right.when_true(),
             UnspecializedTypeVarPolicy::Ignore,
             &ConstructionBudget::Unlimited,
             |storage, path, _, conflict| {
@@ -1789,15 +1892,18 @@ mod tests {
                     db,
                     &env,
                     storage,
-                    TypeVarSet::All, post.when_false(),
+                    TypeVarSet::All,
+                    post.when_false(),
                     UnspecializedTypeVarPolicy::Ignore,
-            &ConstructionBudget::Unlimited,
+                    &ConstructionBudget::Unlimited,
                     |_, _, _, conflict| {
                         assert!(!conflict);
                     },
-                ).unwrap();
+                )
+                .unwrap();
             },
-        ).unwrap();
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1853,16 +1959,19 @@ mod tests {
             let builder = ConstraintSetBuilder::new();
             let lhs = create_constraint(db, builder.unlimited(), left, KnownClass::Str);
             let rhs = create_constraint(db, builder.unlimited(), right, KnownClass::Int);
-            let set = lhs.and(db, builder.unlimited(), || rhs).and(db, builder.unlimited(), || {
-                ConstraintSet::constrain_typevar_equivalence_bound(
-                    db,
-                    &env,
-                    builder.unlimited(),
-                    ConstraintProvenance::INFERRED, TypeVarSet::All,
-                    result,
-                    expected,
-                )
-            });
+            let set = lhs
+                .and(db, builder.unlimited(), || rhs)
+                .and(db, builder.unlimited(), || {
+                    ConstraintSet::constrain_typevar_equivalence_bound(
+                        db,
+                        &env,
+                        builder.unlimited(),
+                        ConstraintProvenance::INFERRED,
+                        TypeVarSet::All,
+                        result,
+                        expected,
+                    )
+                });
             let mut storage = builder.storage.borrow_mut();
             let ante1 = storage
                 .interior_node_data(lhs.diagram().unwrap().node)
@@ -1889,7 +1998,8 @@ mod tests {
             let set = set.diagram().unwrap();
             let orders = storage.calculate_source_orders(set.source_order);
             let mut path = set.node.path_assignments(db, &env, &mut storage, &orders);
-            path.add_sequents(db, &env, &mut storage, &map, &ConstructionBudget::Unlimited).unwrap();
+            path.add_sequents(db, &env, &mut storage, &map, &ConstructionBudget::Unlimited)
+                .unwrap();
             let inferable = TypeVarSet::from_typevars(db, [left, right, result]);
             let support = Support::from_typevar_set(db, &mut storage, inferable);
             // Reusing the path exercises activation rollback, including negatively walked roots.
@@ -1897,7 +2007,9 @@ mod tests {
                 let node = if polarity == Polarity::Positive {
                     set.node
                 } else {
-                    set.node.negate(&mut storage, &ConstructionBudget::Unlimited).unwrap()
+                    set.node
+                        .negate(&mut storage, &ConstructionBudget::Unlimited)
+                        .unwrap()
                 };
                 let orders = storage.calculate_source_orders(set.source_order);
                 let (mut walker, _) = SolutionWalker::for_node(
@@ -1971,7 +2083,13 @@ mod tests {
                         gradual,
                     )
                 })
-                .reduce_inferable(db, &env, builder, TypeVarSet::from_typevars(db, [local]), TypeVarSet::All)
+                .reduce_inferable(
+                    db,
+                    &env,
+                    builder,
+                    TypeVarSet::from_typevars(db, [local]),
+                    TypeVarSet::All,
+                )
         });
         for reverse in [false, true] {
             for reload in [false, true] {
@@ -1983,19 +2101,24 @@ mod tests {
                     db,
                     &env,
                     builder.unlimited(),
-                    ConstraintProvenance::INFERRED, TypeVarSet::All,
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
                     result,
                     string,
                 );
                 let explicit = builder.unlimited().load(db, &env, &relation);
                 let explicit = if reverse {
-                    later
-                        .and(db, builder.unlimited(), || explicit)
-                        .and(db, builder.unlimited(), || antecedents)
+                    later.and(db, builder.unlimited(), || explicit).and(
+                        db,
+                        builder.unlimited(),
+                        || antecedents,
+                    )
                 } else {
-                    antecedents
-                        .and(db, builder.unlimited(), || explicit)
-                        .and(db, builder.unlimited(), || later)
+                    antecedents.and(db, builder.unlimited(), || explicit).and(
+                        db,
+                        builder.unlimited(),
+                        || later,
+                    )
                 };
                 let expected = explicit.solutions(db, &env, inferable).unwrap();
                 assert!(matches!(
@@ -2050,8 +2173,11 @@ mod tests {
                 };
                 let implicit = implicit.diagram().unwrap();
                 let orders = storage.calculate_source_orders(implicit.source_order);
-                let mut path = implicit.node.path_assignments(db, &env, &mut storage, &orders);
-                path.add_sequents(db, &env, &mut storage, &map, &ConstructionBudget::Unlimited).unwrap();
+                let mut path = implicit
+                    .node
+                    .path_assignments(db, &env, &mut storage, &orders);
+                path.add_sequents(db, &env, &mut storage, &map, &ConstructionBudget::Unlimited)
+                    .unwrap();
                 let support = Support::from_typevar_set(db, &mut storage, inferable);
                 let orders = storage.calculate_source_orders(implicit.source_order);
                 let (mut walker, _) = SolutionWalker::for_node(
@@ -2197,7 +2323,14 @@ mod tests {
                 },
             ]))]),
         };
-        path.add_sequents(db, &env, &mut storage, &rules, &ConstructionBudget::Unlimited).unwrap();
+        path.add_sequents(
+            db,
+            &env,
+            &mut storage,
+            &rules,
+            &ConstructionBudget::Unlimited,
+        )
+        .unwrap();
 
         let [a, b, c] = [a, b, c].map(|atom| {
             let bound = atom
@@ -2212,7 +2345,10 @@ mod tests {
                 &mut storage,
                 TypeVarSet::All,
                 id.when_true(),
-                UnspecializedTypeVarPolicy::Ignore, &ConstructionBudget::Unlimited).unwrap()
+                UnspecializedTypeVarPolicy::Ignore,
+                &ConstructionBudget::Unlimited,
+            )
+            .unwrap()
         };
 
         // Validating A cannot supply inference evidence for B.
