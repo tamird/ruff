@@ -1720,9 +1720,8 @@ def invariant_unfixed_declared_upper[I, N: int]() -> None:
 
 ### Negative decisions
 
-A positive constraint on a non-inferable variable must be compatible with its declared upper bound
-or finite domain, even though that variable is not returned. Excluding every member of a declared
-finite domain also makes the constraint set unsatisfiable.
+Existentially binding a variable keeps it out of the result. The witness must still satisfy its
+declared upper bound or finite domain, including when the body excludes every declared choice.
 
 ```py
 from ty_extensions._internal import ConstraintSet
@@ -1730,22 +1729,22 @@ from ty_extensions._internal import ConstraintSet
 def incompatible_finite_noninferable[I, N: (int, str)]() -> None:
     constraints = ConstraintSet.range(bytes, N, bytes)
     # revealed: None
-    reveal_type(constraints.solutions(inferable=tuple[I]))
+    reveal_type(constraints.exists(tuple[N]).solutions(inferable=tuple[I]))
 
 def incompatible_bounded_noninferable[I, N: str]() -> None:
     constraints = ConstraintSet.range(int, N, int)
     # revealed: None
-    reveal_type(constraints.solutions(inferable=tuple[I]))
+    reveal_type(constraints.exists(tuple[N]).solutions(inferable=tuple[I]))
 
 def negative_finite_noninferable[I, N: (int, str)]() -> None:
     constraints = ~ConstraintSet.range(int, N, int) & ~ConstraintSet.range(str, N, str)
-    reveal_type(constraints.solutions(inferable=tuple[I]))  # revealed: None
+    reveal_type(constraints.exists(tuple[N]).solutions(inferable=tuple[I]))  # revealed: None
 ```
 
 ### Alternatives with different declared-domain validity
 
 An invalid alternative must not prevent another alternative from producing a solution, even when
-both reach the same remaining constraints. The non-inferable variable's declared domain matters
+both reach the same remaining constraints. The local witness must satisfy its declared domain
 regardless of the order of the alternatives.
 
 ```py
@@ -1756,18 +1755,18 @@ def bounded_alternatives[I, N: str]() -> None:
     good = ConstraintSet.equality(N, str)
     bad = ConstraintSet.equality(N, int)
     # revealed: tuple[Solution[I=bytes]]
-    reveal_type((inferred & (good | bad)).solutions(inferable=tuple[I]))
+    reveal_type((inferred & (good | bad)).exists(tuple[N]).solutions(inferable=tuple[I]))
     # revealed: tuple[Solution[I=bytes]]
-    reveal_type((inferred & (bad | good)).solutions(inferable=tuple[I]))
+    reveal_type((inferred & (bad | good)).exists(tuple[N]).solutions(inferable=tuple[I]))
 
 def constrained_alternatives[I, N: (int, str)]() -> None:
     inferred = ConstraintSet.equality(I, bytes)
     good = ConstraintSet.equality(N, str)
     bad = ConstraintSet.equality(N, bytes)
     # revealed: tuple[Solution[I=bytes]]
-    reveal_type((inferred & (good | bad)).solutions(inferable=tuple[I]))
+    reveal_type((inferred & (good | bad)).exists(tuple[N]).solutions(inferable=tuple[I]))
     # revealed: tuple[Solution[I=bytes]]
-    reveal_type((inferred & (bad | good)).solutions(inferable=tuple[I]))
+    reveal_type((inferred & (bad | good)).exists(tuple[N]).solutions(inferable=tuple[I]))
 ```
 
 ### Negative inferable decisions and correlated outputs
