@@ -4103,9 +4103,10 @@ impl<'db> OverloadFilter<'db> {
                 );
 
                 let inferable = current.inferable;
-                if top_materialized_argument_type
-                    .when_assignable_to_owned(db, env, parameter_types, inferable)
-                    .query(|_, when| when.is_always_satisfied(db, env, inferable))
+                if !any_over_type(db, env, parameter_types, false, |ty| ty.is_divergent())
+                    && top_materialized_argument_type
+                        .when_assignable_to_owned(db, env, parameter_types, inferable)
+                        .query(|_, when| when.is_always_satisfied(db, env, inferable))
                 {
                     return prefix_len;
                 }
