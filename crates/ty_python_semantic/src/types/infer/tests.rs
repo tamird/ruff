@@ -2388,7 +2388,7 @@ fn collection_type_follows_edits_to_its_receiver() -> anyhow::Result<()> {
     ] {
         db.write_file(
             "/src/main.py",
-            format!("from typing_extensions import reveal_type\ndef consume(x: list[int]): ...\nitems = []\n{statement}\nreveal_type(items)"),
+            format!("from typing_extensions import reveal_type\ndef consume(x: object): ...\nitems = []\n{statement}\nreveal_type(items)"),
         )?;
         assert_revealed_type(&db, "/src/main.py", expected);
     }

@@ -6782,6 +6782,7 @@ impl InteriorNode {
         let mut constraints: SmallVec<[_; 8]> = SmallVec::from_elem(None, source_orders.len());
         let mut seen = FxHashSet::from_iter([self.node()]);
         let mut queue = VecDeque::from(vec![self.node()]);
+        let mut sequent_locals = Support::default();
         while let Some(node) = queue.pop_front() {
             node.for_each_unique_constraint(storage, &mut |constraint_id| match storage
                 .constraint_data(constraint_id)
@@ -6794,6 +6795,7 @@ impl InteriorNode {
                     constraints[index] = Some(constraint);
                 }
                 Constraint::Existential(existential) => {
+                    sequent_locals |= &existential.locals;
                     if seen.insert(existential.body) {
                         queue.push_back(existential.body);
                     }
@@ -6827,7 +6829,11 @@ impl InteriorNode {
 
         independent_typevars.retain(|typevar| !dependent_typevars.contains(typevar));
 
-        PathAssignments::new(constraints.into_iter().flatten(), independent_typevars)
+        PathAssignments::new(
+            constraints.into_iter().flatten(),
+            independent_typevars,
+            sequent_locals,
+        )
     }
 }
 

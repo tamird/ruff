@@ -82,6 +82,8 @@ pub(crate) struct PathAssignments {
     pending_substitutions: Vec<(AtomicConstraintId, AtomicConstraintId)>,
     /// The typevars that are bound by a quantifier on this path.
     pub(super) quantified_typevars: Support,
+    /// Fresh local variables that can be solved when deriving implications from their bounds.
+    sequent_locals: Support,
     /// Positions in `assignments`, cleared when their branch is left. Fuel stays in the map so
     /// replenishment and rollback do not need to update these indices.
     positive_assignment_indices: IndexVec<AtomicConstraintId, Option<AssignmentIndex>>,
@@ -216,6 +218,7 @@ impl Default for PathAssignments {
             substituted_constraints: FxIndexSet::default(),
             pending_substitutions: Vec::default(),
             quantified_typevars: Support::default(),
+            sequent_locals: Support::default(),
             positive_assignment_indices: IndexVec::default(),
             fuel_undo: Vec::default(),
             remaining_overall_fuel: OVERALL_FUEL_BUDGET,
@@ -296,6 +299,7 @@ impl PathAssignments {
     pub(super) fn new(
         constraints: impl IntoIterator<Item = AtomicConstraintId>,
         independent_typevars: FxHashSet<TypeVarId>,
+        sequent_locals: Support,
     ) -> Self {
         let discovered = constraints
             .into_iter()
@@ -304,6 +308,7 @@ impl PathAssignments {
         Self {
             discovered,
             independent_typevars,
+            sequent_locals,
             ..Self::default()
         }
     }
@@ -681,6 +686,9 @@ impl PathAssignments {
     ) -> R {
         let previous_quantified_typevars = self.quantified_typevars.clone();
         self.quantified_typevars |= quantified_typevars;
+        // Derived relations can introduce locals after the initial diagram walk. Their
+        // fresh identities let the path keep the same implications across sibling edges.
+        self.sequent_locals |= quantified_typevars;
         let result = f(self);
         self.quantified_typevars = previous_quantified_typevars;
         result
@@ -947,6 +955,18 @@ impl PathAssignments {
             return Ok(());
         }
 
+        let inferable = if inferable == TypeVarSet::All || self.sequent_locals.iter().next().is_none()
+        {
+            inferable
+        } else {
+            inferable.merge(
+                db,
+                TypeVarSet::from_typevars(
+                    db,
+                    self.sequent_locals.iter().map(|id| storage.typevar_data(id)),
+                ),
+            )
+        };
         let constraint_data = storage.atomic_constraint_data(constraint);
         if let Some(map) = SequentMap::for_constraint(db, env, constraint_data, inferable) {
             let added = self.add_sequents(db, env, storage, map, construction)?;
@@ -1600,7 +1620,11 @@ mod tests {
             });
             for first in [validity, mixed, evidence] {
                 for second in [validity, mixed, evidence] {
-                    let mut path = PathAssignments::new([first, second], FxHashSet::default());
+                    let mut path = PathAssignments::new(
+                        [first, second],
+                        FxHashSet::default(),
+                        Support::default(),
+                    );
                     path.walk_edge(
                         db,
                         &env,
