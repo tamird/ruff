@@ -9534,7 +9534,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             FxHashMap::default();
         let mut later_exact_context: Option<Vec<Type<'db>>> = None;
         let mut conflicting_exact_contexts = false;
-        let mut later_inferred_types = SmallVec::<[_; 2]>::new();
 
         if tcx.expected_type().is_none()
             && let Some(collection_expr) = collection_expr
@@ -9596,9 +9595,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             *identity_instance
                         };
                         builder.infer(inference_instance, *constraint).ok()?;
-                        if elts.is_empty() && *kind == CollectionUseConstraintKind::Inferred {
-                            later_inferred_types.push(*constraint);
-                        }
                         if *kind == CollectionUseConstraintKind::Context {
                             let (contexts, variances, exact_context) =
                                 project_element_context(Some(*constraint), &builder);
@@ -9696,19 +9692,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
         }
 
-        if !conflicting_exact_contexts
-            && let Some(specialization) = later_exact_context
-            // Use an exact read context only if it accommodates types inferred from other uses.
-            && later_inferred_types.iter().all(|inferred| {
-                inferred
-                    .known_specialization(db, env, collection_class)
-                    .is_some_and(|inferred| {
-                        inferred.types(db).iter().zip(&specialization).all(
-                            |(&actual, &expected)| actual.is_assignable_to(db, env, expected),
-                        )
-                    })
-            })
-        {
+        if !conflicting_exact_contexts && let Some(specialization) = later_exact_context {
             let class_type = class.apply_specialization(db, |context| {
                 context.specialize_recursive(db, specialization.into_iter().map(Some))
             });

@@ -4165,21 +4165,21 @@ reveal_type(dict_result)  # revealed: dict[str, int | str]
 
 def make_list() -> list[str]:
     result = list()
-    result.append(1)
-    reveal_type(result)  # revealed: list[int | str]
-    return result  # error: [invalid-explicit-return]
+    result.append(1)  # error: [invalid-argument-type]
+    reveal_type(result)  # revealed: list[str]
+    return result
 
 def make_set() -> set[str]:
     result = set()
-    result.add(1)
-    reveal_type(result)  # revealed: set[int | str]
-    return result  # error: [invalid-explicit-return]
+    result.add(1)  # error: [invalid-argument-type]
+    reveal_type(result)  # revealed: set[str]
+    return result
 
 def make_dict() -> dict[str, str]:
     result = dict()
-    result["x"] = 1
-    reveal_type(result)  # revealed: dict[str, int | str]
-    return result  # error: [invalid-explicit-return]
+    result["x"] = 1  # error: [invalid-assignment]
+    reveal_type(result)  # revealed: dict[str, str]
+    return result
 
 set_alias = set
 aliased_result = set_alias()
@@ -4422,16 +4422,9 @@ reveal_type(x20)  # revealed: dict[str, int | str]
 
 ```py
 x21 = []
-_: list[int] = x21  # error: [invalid-assignment]
-
-# TODO: We should error on this `append` instead of the assignment and not union
-# later constraints after the element type has been fully constrained above, to
-# avoid confusing error messages where the type of the collection may be unexpectedly
-# influenced by uses later in the scope.
-x21.append("a")
-
-# TODO: This would then reveal `list[int]`.
-reveal_type(x21)  # revealed: list[int | str]
+_: list[int] = x21
+x21.append("a")  # error: [invalid-argument-type]
+reveal_type(x21)  # revealed: list[int]
 ```
 
 ```py
@@ -5130,8 +5123,8 @@ def ambiguous(tag: int | str):
 
 ## Collection call constraints preserve value checks
 
-Parameter context combines with literal elements and mutations. Incompatible values and conflicting
-consumers still report argument errors.
+An invariant parameter can supply the element type of an unannotated empty collection. Populated
+literals and conflicting parameter types still produce argument errors.
 
 ```py
 def consume_ints(values: list[int]) -> None: ...
@@ -5142,8 +5135,8 @@ def populated():
 
 def mutated():
     values = []
-    consume_ints(values)  # error: [invalid-argument-type]
-    values.append("wrong")
+    consume_ints(values)
+    values.append("wrong")  # error: [invalid-argument-type]
 
 def conflicting():
     values = []
@@ -5283,17 +5276,18 @@ def unrelated():
     reveal_type(values)  # revealed: dict[Unknown, Unknown]
 ```
 
-Concrete incompatible values and genuine gradual inputs still contribute to the element type:
+An invariant return type can reject an incompatible write. Without that context, a gradual value
+still contributes to the inferred element type:
 
 ```py
 from typing import Any
 
 def mixed() -> dict[str, int]:
     values = {}
-    values["other"] = "text"
+    values["other"] = "text"  # error: [invalid-assignment]
     values["key"] = values.get("key", 0)
-    reveal_type(values)  # revealed: dict[str, str | int]
-    return values  # error: [invalid-explicit-return]
+    reveal_type(values)  # revealed: dict[str, int]
+    return values
 
 def gradual(value: Any):
     values = {}
