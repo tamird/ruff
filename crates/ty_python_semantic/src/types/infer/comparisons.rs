@@ -900,9 +900,13 @@ fn infer_binary_type_comparison_inner<'db>(
     let db = context.db();
     let env = &context.program_environment();
 
-    // An empty operand domain cannot reach comparison dispatch.
+    // An empty operand domain cannot reach comparison dispatch. Membership still
+    // has a Boolean result type; reachability accounts for the uninhabited operand.
     if left.is_never() || right.is_never() {
-        return Ok(Type::Never);
+        return Ok(match op {
+            NonIdentityOperator::Membership(_) => KnownClass::Bool.to_instance(db, env),
+            NonIdentityOperator::Rich(_) => Type::Never,
+        });
     }
 
     if let Some(comparison) = WideLiteralComparison::new(db, env, left, right) {
