@@ -1507,8 +1507,7 @@ def identity(value: T) -> T:
     return value
 
 identity("x")  # error: [invalid-argument-type]
-# TODO: Solve for the decorator's bounded variables and accept this call.
-identity(1)  # error: [invalid-argument-type]
+identity(1)
 ```
 
 ## Gradual class parameters

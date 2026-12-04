@@ -9512,6 +9512,17 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
             expected_ty = expected_ty.apply_specialization(db, specialization);
         }
 
+        // In a one-argument callback call, the failed solve belongs to this argument.
+        // An Unknown from diagnostic recovery can otherwise make the callback appear compatible.
+        let unsatisfied_callback_constraints = self.arguments.len() == 1
+            && self.inference.is_some_and(|inference| {
+                matches!(
+                    inference.solutions(db),
+                    TypeVarInferenceSolutions::Unavailable(TypeVarInferenceFallback::Unsatisfiable)
+                )
+            })
+            && matches!(declared_type.resolve_type_alias(db), Type::Callable(_));
+
         // Some typing special forms are valid class-info arguments at runtime but are not
         // assignable to typeshed's `isinstance`/`issubclass` class-info annotation.
         let is_valid_isinstance_target = || {
@@ -9551,9 +9562,12 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
             && !constructor_receiver
             && (!has_starred_annotation || matched_parameter.expected_type.is_some())
             && !is_valid_isinstance_target()
-            && argument_type
-                .when_assignable_to_owned(db, self.env, expected_ty, self.inferable_typevars)
-                .query(|_, when| when.is_never_satisfied(db, self.env, self.inferable_typevars))
+            && (unsatisfied_callback_constraints
+                || argument_type
+                    .when_assignable_to_owned(db, self.env, expected_ty, self.inferable_typevars)
+                    .query(|_, when| {
+                        when.is_never_satisfied(db, self.env, self.inferable_typevars)
+                    }))
             && !self.should_defer_typevartuple_callable_check(
                 parameter.annotated_type(),
                 expected_ty,
@@ -9566,7 +9580,11 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
                 parameter: ParameterContext::new(parameter, parameter_index, positional),
                 argument_index: adjusted_argument_index,
                 last_argument_index: None,
-                expected_ty,
+                expected_ty: if unsatisfied_callback_constraints {
+                    declared_type
+                } else {
+                    expected_ty
+                },
                 provided_ty: argument_type,
                 provenance: matched_parameter.provenance,
                 parameter_source: None,
