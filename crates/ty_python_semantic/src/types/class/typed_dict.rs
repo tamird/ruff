@@ -851,6 +851,12 @@ fn synthesize_typed_dict_merge<'db>(
             &[KnownClass::Str.to_instance(db, env), Type::any()],
         );
 
+        // Every TypedDict is a dict at runtime, although most cannot be used as a mutable
+        // dict[str, Any]. An open TypedDict with no declared items accepts them all.
+        let any_typed_dict = TypedDictType::from_schema_items(db, TypedDictSchema::default());
+        let merge_operand =
+            UnionType::from_two_elements(db, env, dict_param_ty, Type::TypedDict(any_typed_dict));
+
         let dict_return_ty = KnownClass::Dict.to_specialized_instance(
             db,
             env,
@@ -875,7 +881,7 @@ fn synthesize_typed_dict_merge<'db>(
             Parameter::positional_only(Some(Name::new_static("self")))
                 .with_annotated_type(instance_ty),
             Parameter::positional_only(Some(Name::new_static("value")))
-                .with_annotated_type(dict_param_ty),
+                .with_annotated_type(merge_operand),
         ];
         overloads.push(Signature::new(
             Parameters::standard(overload_three_parameters),

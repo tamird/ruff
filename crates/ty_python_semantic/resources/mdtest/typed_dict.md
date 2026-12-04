@@ -260,6 +260,13 @@ When the other operand is not compatible with the `TypedDict`, the result falls 
 reveal_type(bob | {"name": 42})  # revealed: dict[str, object]
 reveal_type({"name": 42} | bob)  # revealed: dict[str, object]
 
+class NumericName(TypedDict, closed=True):
+    name: int
+
+def _(other: NumericName):
+    reveal_type(bob | other)  # revealed: dict[str, object]
+    reveal_type(bob.__ror__(other))  # revealed: dict[str, object]
+
 # Key not present in the TypedDict
 reveal_type(bob | {"unknown_key": 1})  # revealed: dict[str, object]
 reveal_type({"unknown_key": 1} | bob)  # revealed: dict[str, object]
