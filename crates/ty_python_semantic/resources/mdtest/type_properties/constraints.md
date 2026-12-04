@@ -281,66 +281,27 @@ def _[T]() -> None:
 
 ## Solving declared upper bounds
 
-### Unrestricted caller-fixed type variables
+### Caller-fixed variables in generic calls
 
-An inferred type variable must satisfy its declared upper bound for every specialization of a
-caller-fixed type variable. The solver cannot narrow the caller's variable to make the bound hold.
+A call cannot narrow an unrestricted caller type variable to meet a declared bound. If the
+caller's variable already satisfies the bound, inference preserves its identity.
 
 ```py
 from typing import TypeVar
-from ty_extensions._internal import ConstraintSet
 
-def unrestricted[S, T: str]() -> None:
-    constraints = ConstraintSet.lower_bound(S, T)
-    reveal_type(constraints.solutions_for(T, inferable=tuple[T]))  # revealed: None
+def identity[T: str](value: T) -> T:
+    return value
+
+def unrestricted[S](value: S) -> None:
+    identity(value)  # error: [invalid-argument-type]
+
+def bounded[S: str](value: S) -> None:
+    reveal_type(identity(value))  # revealed: S@bounded
 
 S = TypeVar("S")
-T = TypeVar("T", bound=str)
 
-def legacy_unrestricted(source: S, target: T) -> None:
-    constraints = ConstraintSet.lower_bound(S, T)
-    reveal_type(constraints.solutions_for(T, inferable=tuple[T]))  # revealed: None
-```
-
-### Bounded caller-fixed type variables
-
-A caller-fixed variable whose upper bound satisfies the inferred variable's bound is a valid
-solution.
-
-```py
-from typing import TypeVar
-from ty_extensions._internal import ConstraintSet
-
-def bounded[S: str, T: str]() -> None:
-    constraints = ConstraintSet.lower_bound(S, T)
-    reveal_type(constraints.solutions_for(T, inferable=tuple[T]))  # revealed: tuple[Solution[T=S@bounded]]
-
-BoundedS = TypeVar("BoundedS", bound=str)
-T = TypeVar("T", bound=str)
-
-def legacy_bounded(source: BoundedS, target: T) -> None:
-    constraints = ConstraintSet.lower_bound(BoundedS, T)
-    reveal_type(constraints.solutions_for(T, inferable=tuple[T]))  # revealed: tuple[Solution[T=BoundedS@legacy_bounded]]
-```
-
-### Alternative solutions
-
-The solver keeps valid alternatives while rejecting an invalid caller-fixed solution.
-
-```py
-from typing import TypeVar
-from ty_extensions._internal import ConstraintSet
-
-def alternatives[S, T: str]() -> None:
-    constraints = ConstraintSet.lower_bound(S, T) | ConstraintSet.equality(T, str)
-    reveal_type(constraints.solutions_for(T, inferable=tuple[T]))  # revealed: tuple[Solution[T=str]]
-
-S = TypeVar("S")
-T = TypeVar("T", bound=str)
-
-def legacy_alternatives(source: S, target: T) -> None:
-    constraints = ConstraintSet.lower_bound(S, T) | ConstraintSet.equality(T, str)
-    reveal_type(constraints.solutions_for(T, inferable=tuple[T]))  # revealed: tuple[Solution[T=str]]
+def legacy_unrestricted(value: S) -> None:
+    identity(value)  # error: [invalid-argument-type]
 ```
 
 ### Nested caller-fixed type variables
@@ -361,6 +322,10 @@ def unrestricted[S, T: Source[str]]() -> None:
 def bounded[S: str, T: Source[str]]() -> None:
     constraints = ConstraintSet.lower_bound(Source[S], T)
     reveal_type(constraints.solutions_for(T, inferable=tuple[T]))  # revealed: tuple[Solution[T=Source[S@bounded]]]
+
+def alternatives[S, T: Source[str]]() -> None:
+    constraints = ConstraintSet.lower_bound(Source[S], T) | ConstraintSet.equality(T, Source[str])
+    reveal_type(constraints.solutions_for(T, inferable=tuple[T]))  # revealed: tuple[Solution[T=Source[str]]]
 ```
 
 ```py
