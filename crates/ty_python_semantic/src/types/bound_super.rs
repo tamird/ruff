@@ -965,10 +965,11 @@ impl<'db> BoundSuperType<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         attribute: PlaceAndQualifiers<'db>,
+        policy: crate::types::MemberLookupPolicy,
     ) -> Option<MemberLookupResult<'db>> {
         let (instance, owner) = self.owner(db).descriptor_binding(db, env)?;
         let (member, _, descriptor_error) =
-            Type::try_call_dunder_get_on_attribute(db, env, attribute, instance, owner);
+            Type::try_call_dunder_get_on_attribute(db, env, attribute, instance, owner, policy);
         Some(member_lookup_result(
             db,
             member,
