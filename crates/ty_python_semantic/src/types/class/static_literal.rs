@@ -3530,7 +3530,9 @@ impl<'db> StaticClassLiteral<'db> {
                             return union_with_implicit(implicit);
                         }
                         Member {
-                            inner: declared.with_qualifiers(qualifiers),
+                            inner: declared.with_qualifiers(
+                                qualifiers | TypeQualifiers::BARE_CLASS_ANNOTATION,
+                            ),
                         }
                     }
                 }
@@ -3579,6 +3581,53 @@ impl<'db> StaticClassLiteral<'db> {
                 ..
             } | FieldKind::Pydantic { .. }
         )
+    }
+
+    /// A bare annotation supplies a type even when no class or instance value backs it.
+    pub(crate) fn annotation_may_lack_value(
+        db: &'db dyn Db,
+        name: &str,
+        class_member: PlaceAndQualifiers<'db>,
+        field: PlaceAndQualifiers<'db>,
+    ) -> bool {
+        if !field
+            .qualifiers
+            .contains(TypeQualifiers::BARE_CLASS_ANNOTATION)
+        {
+            return false;
+        }
+        // A subclass can supply a default for a field declared on a base class.
+        if let Place::Defined(place) = class_member.place
+            && place.is_definitely_defined()
+            && let Some(definition) = place.provenance.definition()
+            && !matches!(definition.kind(db), DefinitionKind::AnnotatedAssignment(assignment) if !assignment.has_value())
+        {
+            return false;
+        }
+        let Place::Defined(field) = field.place else {
+            return false;
+        };
+        let Some(declaration) = field.provenance.definition() else {
+            return true;
+        };
+        let scope = declaration.scope(db);
+        if scope.file(db).is_stub(db) {
+            return false;
+        }
+        let Some(node) = scope.node(db).as_class() else {
+            return true;
+        };
+        let index = semantic_index(db, scope.program_file(db));
+        let Some(class) =
+            crate::types::infer::original_class_type(db, index.expect_single_definition(db, node))
+                .and_then(ClassLiteral::as_static)
+        else {
+            return true;
+        };
+        !(class
+            .member_sources(db)
+            .has_implicit_instance_attribute(db, name)
+            || class.is_own_dataclass_instance_field(db, name))
     }
 
     /// Returns the converter's input type, i.e. the type of its value parameter (typically the

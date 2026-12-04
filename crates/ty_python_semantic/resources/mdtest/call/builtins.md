@@ -79,6 +79,31 @@ str("Müsli", "utf-8")
 str(b"M\xc3\xbcsli", b"utf-8")
 ```
 
+## Calls to `getattr`
+
+```py
+from typing import assert_type
+
+class Record:
+    label: str
+
+    def size(self) -> int:
+        return 1
+
+    @property
+    def key(self) -> int:
+        raise AttributeError
+
+    def __getattr__(self, name: str) -> bytes:
+        return b"missing"
+
+def check(record: Record, name: str):
+    assert_type(getattr(record, "size", None)(), int)
+    assert_type(getattr(record, "key", None), int | bytes | None)
+    assert_type(getattr(record, "label"), str | bytes)
+    getattr(record, name).anything()
+```
+
 ## Calls to `isinstance`
 
 We infer `Literal[True]` for a limited set of cases where we can be sure that the answer is correct,

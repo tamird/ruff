@@ -2342,6 +2342,9 @@ pub enum KnownFunction {
     /// `builtins.issubclass`
     #[strum(serialize = "issubclass")]
     IsSubclass,
+    /// `builtins.getattr`
+    #[strum(serialize = "getattr")]
+    GetAttr,
     /// `builtins.hasattr`
     #[strum(serialize = "hasattr")]
     HasAttr,
@@ -2514,6 +2517,7 @@ impl KnownFunction {
         match self {
             Self::IsInstance
             | Self::IsSubclass
+            | Self::GetAttr
             | Self::HasAttr
             | Self::Len
             | Self::Repr
@@ -2629,6 +2633,7 @@ pub(crate) mod tests {
                 KnownFunction::Len
                 | KnownFunction::Repr
                 | KnownFunction::IsInstance
+                | KnownFunction::GetAttr
                 | KnownFunction::HasAttr
                 | KnownFunction::IsSubclass
                 | KnownFunction::DunderImport => KnownModule::Builtins,

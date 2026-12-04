@@ -292,6 +292,7 @@ fn bind_attribute<'db>(
         let member = Type::resolve_descriptor_access(
             db,
             env,
+            crate::types::MemberLookupPolicy::empty(),
             class_member,
             receiver,
             instance_member.into(),

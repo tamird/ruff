@@ -1446,6 +1446,8 @@ bitflags! {
         /// track the owned and inherited generic contexts separately in `Signature` and not
         /// preemptively merge them.
         const INHERIT_GENERIC_CONTEXT = 1 << 6;
+        /// Include the value returned by a receiver's `__getattr__` if a descriptor raises `AttributeError`.
+        const GETATTR_CALL = 1 << 7;
     }
 }
 
@@ -5615,6 +5617,7 @@ impl<'db> Type<'db> {
             Place::bound(self).into(),
             instance,
             owner,
+            MemberLookupPolicy::empty(),
         );
         member
             .ignore_possibly_undefined()
@@ -5630,6 +5633,7 @@ impl<'db> Type<'db> {
         attribute: PlaceAndQualifiers<'db>,
         instance: Option<Type<'db>>,
         owner: Type<'db>,
+        lookup_policy: MemberLookupPolicy,
     ) -> (
         PlaceAndQualifiers<'db>,
         AttributeKind,
@@ -5661,10 +5665,20 @@ impl<'db> Type<'db> {
                 .with_qualifiers(qualifiers),
                 instance,
                 owner,
+                lookup_policy,
             );
         }
 
-        let (member, kind, error) = match attribute {
+        let mut may_raise = false;
+        let mut descriptor_result = |descriptor: Type<'db>, value| {
+            // Binding a function and reading a property on its class do not run user code.
+            may_raise |= lookup_policy.contains(MemberLookupPolicy::GETATTR_CALL)
+                && !matches!(descriptor, Type::FunctionLiteral(_))
+                && !(instance.is_none() && matches!(descriptor, Type::PropertyInstance(_)));
+            value
+        };
+
+        let (mut member, kind, error) = match attribute {
             // A directly dynamic attribute could be a data descriptor even though we cannot see
             // its methods. Preserve that uncertainty, along with the existing bottom and cycle
             // behavior, without performing member lookups that cannot add information.
@@ -5701,7 +5715,7 @@ impl<'db> Type<'db> {
                         let ty = match result {
                             Some(DescriptorGetResult { return_type, kind }) => {
                                 all_data_descriptors &= kind.is_data();
-                                return_type
+                                descriptor_result(*elem, return_type)
                             }
                             None => {
                                 all_data_descriptors = false;
@@ -5751,7 +5765,9 @@ impl<'db> Type<'db> {
                                     error = error.or(Some(failure.context));
                                     Some(failure.fallback())
                                 })
-                                .map_or(*elem, |result| result.return_type);
+                                .map_or(*elem, |result| {
+                                    descriptor_result(*elem, result.return_type)
+                                });
                             Place::Defined(DefinedPlace {
                                 ty,
                                 origin,
@@ -5792,7 +5808,7 @@ impl<'db> Type<'db> {
                 if let Some(DescriptorGetResult { return_type, kind }) = result {
                     (
                         Place::Defined(DefinedPlace {
-                            ty: return_type,
+                            ty: descriptor_result(attribute_ty, return_type),
                             origin,
                             definedness: boundness,
                             public_type_policy,
@@ -5810,6 +5826,11 @@ impl<'db> Type<'db> {
             _ => (attribute, AttributeKind::NormalOrNonDataDescriptor, None),
         };
 
+        if may_raise {
+            member
+                .qualifiers
+                .insert(TypeQualifiers::MAY_RAISE_ATTRIBUTE_ERROR);
+        }
         (member, kind, error)
     }
 
@@ -5955,7 +5976,15 @@ impl<'db> Type<'db> {
     ) -> MemberLookupResult<'db> {
         let meta_attr_plain =
             Self::instance_lookup_class_member_with_policy(db, env, key, receiver);
-        Self::resolve_descriptor_access(db, env, meta_attr_plain, receiver, fallback, policy)
+        Self::resolve_descriptor_access(
+            db,
+            env,
+            key.policy(db),
+            meta_attr_plain,
+            receiver,
+            fallback,
+            policy,
+        )
     }
 
     /// Apply descriptor precedence to already-resolved class and instance members.
@@ -5965,6 +5994,7 @@ impl<'db> Type<'db> {
     fn resolve_descriptor_access(
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
+        lookup_policy: MemberLookupPolicy,
         meta_attr_plain: PlaceAndQualifiers<'db>,
         receiver: Type<'db>,
         fallback: MemberLookupResult<'db>,
@@ -5980,7 +6010,14 @@ impl<'db> Type<'db> {
             },
             meta_attr_kind,
             meta_attr_error,
-        ) = Self::try_call_dunder_get_on_attribute(db, env, meta_attr_plain, Some(receiver), owner);
+        ) = Self::try_call_dunder_get_on_attribute(
+            db,
+            env,
+            meta_attr_plain,
+            Some(receiver),
+            owner,
+            lookup_policy,
+        );
 
         let meta_attr_error = meta_attr_error.map(MemberLookupErrorKind::DescriptorGet);
         let meta_properties = meta_attr_ty.and_then(|ty| ty.property_deprecations(db));
@@ -6403,10 +6440,23 @@ impl<'db> Type<'db> {
                     }
                     _ => Type::instance_lookup_class_member_with_policy(db, env, key, receiver),
                 };
-                let fallback = this.instance_member(db, env, name_str);
+                let mut fallback = this.instance_member(db, env, name_str);
+                if key.policy(db).contains(MemberLookupPolicy::GETATTR_CALL)
+                    && StaticClassLiteral::annotation_may_lack_value(
+                        db,
+                        name_str,
+                        class_member,
+                        fallback,
+                    )
+                {
+                    fallback
+                        .qualifiers
+                        .insert(TypeQualifiers::MAY_RAISE_ATTRIBUTE_ERROR);
+                }
                 let result = Type::resolve_descriptor_access(
                     db,
                     env,
+                    key.policy(db),
                     class_member,
                     receiver,
                     fallback.into(),
@@ -7056,6 +7106,7 @@ impl<'db> Type<'db> {
                             class_attr_plain,
                             None,
                             receiver,
+                            policy,
                         );
 
                     let result = Type::invoke_descriptor_protocol(
@@ -7134,6 +7185,11 @@ impl<'db> Type<'db> {
                 return Place::bound(self.dunder_class(db, env)).into();
             }
 
+            if self.is_dynamic() && policy.contains(MemberLookupPolicy::GETATTR_CALL) {
+                return Place::bound(self)
+                    .with_qualifiers(TypeQualifiers::MAY_RAISE_ATTRIBUTE_ERROR)
+                    .into();
+            }
             if matches!(self, Type::Dynamic(_) | Type::Divergent(_) | Type::Never) {
                 return Place::bound(self).into();
             }
@@ -7143,6 +7199,53 @@ impl<'db> Type<'db> {
         match receiver {
             Some(receiver) => member_lookup_with_policy_and_receiver_inner(db, key, receiver),
             None => member_lookup_with_policy_inner(db, key),
+        }
+    }
+
+    /// Infer a builtin `getattr` call when every possible name identifies a runtime member.
+    fn getattr(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        names: Type<'db>,
+        default: Option<Type<'db>>,
+    ) -> Option<Type<'db>> {
+        let lookup = |name: Type<'db>| {
+            let name = name.resolve_type_alias(db).as_string_literal()?;
+            let result = self
+                .member_lookup_with_policy_and_receiver(
+                    db,
+                    env,
+                    name.value(db),
+                    MemberLookupPolicy::GETATTR_CALL,
+                    None,
+                )
+                .ok()?;
+            let member = result.member(db);
+            let Place::Defined(place) = member.place else {
+                return None;
+            };
+            if !place.is_definitely_defined()
+                || place
+                    .provenance
+                    .definition()
+                    .is_some_and(|definition| !may_exist_at_runtime(db, definition))
+            {
+                return None;
+            }
+            if let Some(default) = default
+                && member.qualifiers.intersects(
+                    TypeQualifiers::MAY_RAISE_ATTRIBUTE_ERROR | TypeQualifiers::FROM_MODULE_GETATTR,
+                )
+            {
+                Some(UnionType::from_two_elements(db, env, place.ty, default))
+            } else {
+                Some(place.ty)
+            }
+        };
+        match names.resolve_type_alias(db) {
+            Type::Union(union) => union.try_map(db, env, |name| lookup(*name)),
+            name => lookup(name),
         }
     }
 
@@ -8939,6 +9042,21 @@ impl<'db> Type<'db> {
         result: MemberLookupResult<'db>,
         policy: MemberLookupPolicy,
     ) -> MemberLookupResult<'db> {
+        let may_raise = policy.contains(MemberLookupPolicy::GETATTR_CALL)
+            && result.is_ok_and(|member| {
+                member
+                    .member(db)
+                    .qualifiers
+                    .contains(TypeQualifiers::MAY_RAISE_ATTRIBUTE_ERROR)
+            });
+        let hook_return = |ty| {
+            let mut result = Place::bound(ty).with_qualifiers(TypeQualifiers::empty());
+            result.qualifiers.set(
+                TypeQualifiers::MAY_RAISE_ATTRIBUTE_ERROR,
+                policy.contains(MemberLookupPolicy::GETATTR_CALL),
+            );
+            MemberLookupResult::from(result)
+        };
         let custom_getattr_result = || {
             if policy.no_getattr_lookup() {
                 return MemberLookupResult::from(Place::Undefined);
@@ -8963,7 +9081,7 @@ impl<'db> Type<'db> {
                 CallArguments::positional([name_type]),
                 TypeContext::default(),
             ) {
-                Ok(outcome) => Place::bound(outcome.return_type(db, env)).into(),
+                Ok(outcome) => hook_return(outcome.return_type(db, env)),
                 Err(CallDunderError::CallError(_, bindings, _)) => member_lookup_result(
                     db,
                     Place::bound(bindings.return_type(db, env)).into(),
@@ -8973,12 +9091,28 @@ impl<'db> Type<'db> {
                     }),
                     None,
                 ),
+                Err(CallDunderError::PossiblyUnbound { bindings, .. }) if may_raise => {
+                    hook_return(bindings.return_type(db, env))
+                }
                 Err(
                     CallDunderError::PossiblyUnbound { .. } | CallDunderError::MethodNotAvailable,
                 ) => Place::Undefined.into(),
             }
         };
 
+        // If a descriptor raises AttributeError or a declared field has no value, Python
+        // calls __getattr__ after resolving descriptor precedence on the receiver.
+        let after_attribute_error = |result| {
+            if let Ok(fallback) = custom_getattr_result()
+                && let Some(ty) = fallback.member(db).place.ignore_possibly_undefined()
+            {
+                map_member_lookup_type(db, result, |value| {
+                    UnionType::from_two_elements(db, env, value, ty)
+                })
+            } else {
+                result
+            }
+        };
         let getattribute_policy = MemberLookupPolicy::MRO_NO_OBJECT_FALLBACK
             | MemberLookupPolicy::META_CLASS_NO_TYPE_FALLBACK;
         if !self.custom_getattribute_may_affect_lookup(db, env, result)
@@ -8987,6 +9121,9 @@ impl<'db> Type<'db> {
                 .place
                 .is_undefined()
         {
+            if may_raise {
+                return after_attribute_error(result);
+            }
             return member_lookup_or_fall_back_to(db, env, result, custom_getattr_result);
         }
 
@@ -8999,7 +9136,10 @@ impl<'db> Type<'db> {
             TypeContext::default(),
             getattribute_policy,
         ) {
-            Ok(bindings) => Place::bound(bindings.return_type(db, env)).into(),
+            Ok(bindings) if policy.contains(MemberLookupPolicy::GETATTR_CALL) => {
+                return after_attribute_error(hook_return(bindings.return_type(db, env)));
+            }
+            Ok(bindings) => hook_return(bindings.return_type(db, env)),
             Err(CallDunderError::CallError(_, bindings, _)) => member_lookup_result(
                 db,
                 Place::bound(bindings.return_type(db, env)).into(),
@@ -12412,6 +12552,10 @@ bitflags! {
         /// class and `type[C]` when read through a receiver that includes subclasses and could see
         /// an override.
         const NESTED_CLASS = 1 << 8;
+        /// An instance field typed by a class-body annotation without a value.
+        const BARE_CLASS_ANNOTATION = 1 << 9;
+        /// Reading this attribute can invoke Python code or find uninitialized storage.
+        const MAY_RAISE_ATTRIBUTE_ERROR = 1 << 10;
     }
 }
 

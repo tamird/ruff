@@ -3205,7 +3205,13 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
                         if !overriding_class_default {
                             // Annotations take precedence over inferred writes, including augmented
                             // assignments. Avoid inferring method bodies just to discard their types.
-                            return InstanceMemberResult::Done(member.inner);
+                            let mut declared = member.inner;
+                            if definitely_bound_member.is_some() {
+                                declared
+                                    .qualifiers
+                                    .remove(TypeQualifiers::BARE_CLASS_ANNOTATION);
+                            }
+                            return InstanceMemberResult::Done(declared);
                         }
                     }
 

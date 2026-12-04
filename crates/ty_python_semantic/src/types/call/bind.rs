@@ -2589,6 +2589,19 @@ impl<'db> Bindings<'db> {
                             }
                         }
 
+                        Some(KnownFunction::GetAttr) => {
+                            let (receiver, names, default) = match overload.parameter_types() {
+                                [Some(receiver), Some(names)] => (receiver, names, None),
+                                [Some(receiver), Some(names), default] => {
+                                    (receiver, names, *default)
+                                }
+                                _ => continue,
+                            };
+                            if let Some(ty) = receiver.getattr(db, env, *names, default) {
+                                overload.set_return_type(ty);
+                            }
+                        }
+
                         Some(KnownFunction::GetattrStatic) => {
                             let [Some(instance_ty), Some(attr_name), default] =
                                 overload.parameter_types()
