@@ -160,12 +160,13 @@ pub(crate) fn item_type_at_use<'db>(
     if !mapping.builtin {
         return None;
     }
-    mapping
-        .dictionary
-        .items
-        .iter()
-        .find(|item| item.name == key)
-        .map(|item| item.ty)
+    let item = mapping.dictionary.items.iter().find(|item| item.name == key)?;
+    // A list-row observation supplements the ordinary element type only for fields present
+    // in every producer. A field missing from another row still uses ordinary lookup.
+    if !item.is_required() && records::for_binding(db, scope, &subscript.value).is_some() {
+        return None;
+    }
+    Some(item.ty)
 }
 
 pub(crate) fn key_membership_at_use<'db>(
