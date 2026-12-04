@@ -28,9 +28,9 @@ use crate::types::call::{Argument, CallArguments};
 use crate::types::callable::CallableTypeKind;
 use crate::types::constraints::resolution::{SolutionType, resolve_solution};
 use crate::types::constraints::{
-    CandidateSolutions, ConstraintProvenance, ConstraintSet, ConstraintSetBuilder, Construction, ConstructionBudget,
-    IteratorConstraintsExtension, OwnedConstraintSet, Solution, SolutionPaths, SolutionValidity,
-    Solutions,
+    CandidateSolutions, ConstraintProvenance, ConstraintSet, ConstraintSetBuilder, Construction,
+    ConstructionBudget, IteratorConstraintsExtension, OwnedConstraintSet, Solution, SolutionPaths,
+    SolutionValidity, Solutions,
 };
 use crate::types::cyclic::ActiveRecursionDetector;
 use crate::types::generics::{
@@ -49,7 +49,8 @@ use crate::types::typed_dict::{
     unpacked_typed_dict_from_kwargs_annotation,
 };
 use crate::types::typevar::{
-    KeywordProjection, TypeVarDomain, TypeVarFreshening, TypeVarInstance, TypeVarSet, freshening_delta,
+    KeywordProjection, TypeVarDomain, TypeVarFreshening, TypeVarInstance, TypeVarSet,
+    freshening_delta,
 };
 use crate::types::{
     ApplyTypeMappingVisitor, BindingContext, BoundTypeVarIdentity, BoundTypeVarInstance,
@@ -915,7 +916,9 @@ impl<'db> ReceiverConstraints<'db> {
         let mut assignability = checker.clone();
         assignability.relation = TypeRelation::Assignability;
         assignability.typevar_evaluation = TypeVarEvaluation::Lazy;
-        assignability.inferable = TypeVarSet::None;
+        // Keep receiver restrictions in the relation even when the receiver's
+        // type variable is fixed in the enclosing comparison.
+        assignability.inferable = TypeVarSet::All;
         assignability.without_context_collection(|| {
             self.relations
                 .iter()
@@ -938,7 +941,11 @@ impl<'db> ReceiverConstraints<'db> {
                 .iter()
                 .when_all(db, build, |&(receiver, annotation)| {
                     receiver.when_constraint_set_assignable_to(
-                        db, env, annotation, build, TypeVarSet::All,
+                        db,
+                        env,
+                        annotation,
+                        build,
+                        TypeVarSet::All,
                     )
                 })
         })
@@ -2273,7 +2280,9 @@ impl<'db> Signature<'db> {
         let inferable = self.inferable_typevars(db);
         let constraints = ConstraintSetBuilder::new();
         let budget = ConstructionBudget::default();
-        let when = constraints.with_budget(&budget).load(db, env, &receiver_assignability);
+        let when = constraints
+            .with_budget(&budget)
+            .load(db, env, &receiver_assignability);
 
         match when.try_solution_count_up_to(db, env, inferable, 2, &budget) {
             Ok(Some(0)) => return None,
@@ -3897,12 +3906,12 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         }) {
             if checker.typevar_evaluation != TypeVarEvaluation::LazyStatic {
                 checker.typevar_evaluation = if self.is_eager_assignability()
-                || self.typevar_evaluation == TypeVarEvaluation::LazyWithEagerBounds
-            {
-                TypeVarEvaluation::LazyWithEagerBounds
-            } else {
-                TypeVarEvaluation::Lazy
-            };
+                    || self.typevar_evaluation == TypeVarEvaluation::LazyWithEagerBounds
+                {
+                    TypeVarEvaluation::LazyWithEagerBounds
+                } else {
+                    TypeVarEvaluation::Lazy
+                };
             }
         } else if checker.typevar_evaluation == TypeVarEvaluation::Eager
             && checker.relation.is_assignability()
@@ -7886,12 +7895,8 @@ impl<'db> Parameter<'db> {
         let has_unpacked_variadic_annotation = matches!(&kind, ParameterKind::Variadic { .. })
             && annotation_flags.contains(TypeExpressionFlags::UNPACK);
         let is_unpacked_typed_dict_kwargs = matches!(&kind, ParameterKind::KeywordVariadic { .. })
-            && unpacked_typed_dict_from_kwargs_annotation(
-                db,
-                annotated_type,
-                annotation_flags,
-            )
-            .is_some();
+            && unpacked_typed_dict_from_kwargs_annotation(db, annotated_type, annotation_flags)
+                .is_some();
         let annotation_kind = if annotation_flags.contains(TypeExpressionFlags::KEYWORD_PARAM_SPEC)
         {
             ParameterAnnotationKind::KeywordParamSpec

@@ -53,7 +53,7 @@ pub fn all_end_of_scope_members<'db>(
             let member = Member {
                 name: symbol.name().clone(),
                 ty,
-                is_type_check_only: false,
+                is_type_check_only: !may_exist_at_runtime(db, first_reachable_definition),
             };
             Some(MemberWithDefinition {
                 member,
@@ -74,7 +74,7 @@ pub fn all_end_of_scope_members<'db>(
                 let member = Member {
                     name: symbol.name().clone(),
                     ty,
-                    is_type_check_only: false,
+                    is_type_check_only: !may_exist_at_runtime(db, first_reachable_definition),
                 };
                 Some(MemberWithDefinition {
                     member,
@@ -355,7 +355,14 @@ impl<'db> MemberCollector<'_, 'db> {
                             constraints
                                 .elements(db)
                                 .iter()
-                                .map(|ty| all_members_with_object_policy(db, env, *ty, self.object_members))
+                                .map(|ty| {
+                                    all_members_with_object_policy(
+                                        db,
+                                        env,
+                                        *ty,
+                                        self.object_members,
+                                    )
+                                })
                                 .reduce(|acc, members| {
                                     acc.intersection(&members).cloned().collect()
                                 })
@@ -513,10 +520,7 @@ impl<'db> MemberCollector<'_, 'db> {
 
     fn extend_with_mro_members(&mut self, class_literal: ClassLiteral<'db>, access: MemberAccess) {
         let db = self.db;
-        for parent in class_literal
-            .iter_mro(db)
-            .filter_map(ClassBase::into_class)
-        {
+        for parent in class_literal.iter_mro(db).filter_map(ClassBase::into_class) {
             let parent = match parent.class_literal(db) {
                 ClassLiteral::Static(parent) => parent,
                 ClassLiteral::Dynamic(parent) => {

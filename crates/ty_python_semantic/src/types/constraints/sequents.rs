@@ -789,6 +789,8 @@ impl<'db> AtomicConstraint<'db> {
             return;
         }
 
+        // A sequent is conditional on its premises. Keep comparisons of rigid variables
+        // in the conclusion so a scoped proof can evaluate them against its assumptions.
         // TODO: Bound construction of cached solver relations during inference. Comparing
         // these bounds can expand a large diagram before the caller budgets its import.
         let when = lower
@@ -797,7 +799,7 @@ impl<'db> AtomicConstraint<'db> {
                 db,
                 env,
                 upper.bound(),
-                map.inferable,
+                TypeVarSet::All,
                 TypeVarEvaluation::LazyForSolver,
                 ConstraintProvenance::INFERRED,
             );
@@ -827,7 +829,7 @@ impl<'db> AtomicConstraint<'db> {
                 db,
                 env,
                 upper.bound(),
-                map.inferable,
+                TypeVarSet::All,
             );
             let provenance = ConstraintProvenance::derived(lower.provenance(), upper.provenance());
             Self::add_constraint_set_implication(

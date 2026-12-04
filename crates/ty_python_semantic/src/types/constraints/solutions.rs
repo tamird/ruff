@@ -1911,7 +1911,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         // Neither side contains a variable still being inferred. Retain constraints on
         // caller-fixed variables instead of using eager compatibility for this proof.
         let relation =
-            lower.when_constraint_set_assignable_to_owned(db, env, bound, TypeVarSet::None);
+            lower.when_constraint_set_assignable_to_owned(db, env, bound, TypeVarSet::All);
         let (node, source_order) =
             continue_if_ok(storage.load(db, env, &relation, self.limits.construction))?;
         if node == ALWAYS_TRUE {
@@ -1925,7 +1925,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         // Test the negation from an empty path: the evidence path may itself constrain a fixed
         // typevar, but the declared bound has to hold for every allowed specialization of it.
         let validations = storage.node_support(node).cloned().map(|support| {
-            Validations::from_support(db, env, storage, self.inferable, &support, self.inferable)
+            Validations::from_support(db, env, storage, TypeVarSet::All, &support, self.inferable)
         });
         let mut relation_path = node.path_assignments(db, env, storage, &source_orders);
         let has_counterexample = self
@@ -3348,7 +3348,7 @@ impl<'db> Validations<'db> {
                 db,
                 env,
                 storage,
-                TypeVarSet::None,
+                TypeVarSet::All,
                 &mut dependencies,
                 &mut seen,
                 bound_typevar,

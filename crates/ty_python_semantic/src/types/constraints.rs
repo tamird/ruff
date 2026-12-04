@@ -5130,9 +5130,9 @@ impl<'db> CandidateResidual<'db> {
                     db,
                     env,
                     &mut storage,
-                    joint_inferable,
+                    TypeVarSet::All,
                     &support,
-                    TypeVarSet::None,
+                    joint_inferable,
                 );
                 let (node, source_order) =
                     continue_if_ok(validations.as_constraint_set(&mut storage, build.budget))?;
