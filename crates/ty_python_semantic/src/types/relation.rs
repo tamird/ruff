@@ -4957,20 +4957,23 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
                             instance.class(db, env),
                             self.constraints.builder,
                         ),
-                        LiteralValueTypeKind::LiteralString | LiteralValueTypeKind::String(_) => {
-                            KnownClass::Str.when_subclass_of(
+                        LiteralValueTypeKind::LiteralString => {
+                            // Every string literal has runtime class `str`, even when its value is unknown.
+                            return self.check_type_pair(
                                 db,
-                                env,
-                                instance.class(db, env),
-                                self.constraints.builder,
-                            )
+                                KnownClass::Str.to_class_literal(db, env),
+                                instance.to_meta_type(db, env),
+                            );
                         }
-                        LiteralValueTypeKind::Bytes(_) => KnownClass::Bytes.when_subclass_of(
-                            db,
-                            env,
-                            instance.class(db, env),
-                            self.constraints.builder,
-                        ),
+                        // A string or bytes literal can fit a narrower sequence type than its
+                        // class does. For example, `"aa"` is a `Sequence[Literal["a"]]`.
+                        LiteralValueTypeKind::String(_) | LiteralValueTypeKind::Bytes(_) => self
+                            .as_relation_checker(TypeRelation::Assignability)
+                            .check_type_pair(
+                                db,
+                                Type::LiteralValue(literal),
+                                Type::NominalInstance(instance),
+                            ),
                         LiteralValueTypeKind::Enum(enum_literal) => self
                             .as_relation_checker(TypeRelation::Subtyping)
                             .check_type_pair(
