@@ -1675,6 +1675,9 @@ T = TypeVar("T")
 
 class Box(Generic[T]):
     def __init__(self, x: T) -> None: ...
+    def copy(self, x: T) -> None:
+        reveal_type(Box[T](x))  # revealed: Box[T@Box]
+        Box[T](0)  # error: [invalid-argument-type]
 
 reveal_type(Box(1))  # revealed: Box[int]
 ```

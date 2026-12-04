@@ -8393,12 +8393,13 @@ impl<'db> Type<'db> {
 
         let class_literal = class.class_literal(db);
         let class_generic_context = class_literal.generic_context(db);
-        let inferable_class_context =
-            if matches!(self, Type::ClassLiteral(_) | Type::GenericAlias(_)) {
-                class_generic_context
-            } else {
-                None
-            };
+        // In a method of `Box[T]`, the arguments to `Box(...)` determine its type parameter,
+        // while `Box[T](...)` must use the enclosing class's `T`.
+        let inferable_class_context = if matches!(self, Type::ClassLiteral(_)) {
+            class_generic_context
+        } else {
+            None
+        };
         let constructor_member_policy = if inferable_class_context.is_some() {
             MemberLookupPolicy::INHERIT_GENERIC_CONTEXT
         } else {
