@@ -663,8 +663,8 @@ impl<'db> MemberCollector<'_, 'db> {
 /// A member of a type or scope, with the first reachable definition of that member.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct MemberWithDefinition<'db> {
-    pub(crate) member: Member<'db>,
-    pub(crate) first_reachable_definition: Definition<'db>,
+    pub member: Member<'db>,
+    pub first_reachable_definition: Definition<'db>,
 }
 
 /// A member of a type or scope.
@@ -682,10 +682,10 @@ pub struct MemberWithDefinition<'db> {
 /// ordered comparisons.
 #[derive(Clone, Debug)]
 pub struct Member<'db> {
-    pub(crate) name: Name,
-    pub(crate) ty: Type<'db>,
+    pub name: Name,
+    pub ty: Type<'db>,
     /// Whether this member is known to exist only during type checking.
-    pub(crate) is_type_check_only: bool,
+    pub is_type_check_only: bool,
 }
 
 impl<'db> Member<'db> {
