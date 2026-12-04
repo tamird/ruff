@@ -1918,14 +1918,6 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             return ControlFlow::Continue(Some(true));
         }
 
-        // Ordinary assignability treats the caller's variables as fixed. A successful proof
-        // already holds without adding assumptions about those variables.
-        if lower.is_assignable_to(db, env, bound) {
-            return ControlFlow::Continue(Some(true));
-        }
-
-        // Otherwise retain the symbolic relation to test for a counterexample under the
-        // caller's declared bounds.
         let relation =
             lower.when_constraint_set_assignable_to_owned(db, env, bound, TypeVarSet::All);
         let (node, source_order) =
@@ -1934,7 +1926,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             return ControlFlow::Continue(Some(true));
         }
         if node == ALWAYS_FALSE {
-            return ControlFlow::Continue(Some(false));
+            return ControlFlow::Continue(Some(lower.is_assignable_to(db, env, bound)));
         }
         let source_orders = storage.calculate_source_orders(source_order);
         self.source_orders.extend(&source_orders);
@@ -1957,7 +1949,9 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             .map_break(Break::Limits)?;
         let satisfied = match has_counterexample {
             Satisfiability::Unsatisfiable => Some(true),
-            Satisfiability::Satisfiable => Some(false),
+            // Ordinary assignability can accept a gradual bound even when the
+            // symbolic comparison finds a counterexample.
+            Satisfiability::Satisfiable => Some(lower.is_assignable_to(db, env, bound)),
             Satisfiability::Incomplete => {
                 self.incomplete = true;
                 None
