@@ -350,6 +350,7 @@ pub fn references_in_file<'db>(
 ) -> Vec<ReferenceTarget> {
     let search = LocalReferenceSearch {
         target_text: name.into(),
+        matcher: NameMatcher::new(name),
         target_definitions: Definitions::new(definitions.to_vec()),
         import_alias_resolution: ImportAliasResolution::PreserveAliases,
         fixture_resolution: None,

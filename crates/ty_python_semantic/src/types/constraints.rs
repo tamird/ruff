@@ -1255,8 +1255,7 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
             // Retaining a proved quantifier can grow an equivalent recursive query result
             // at every iteration. A truth can depend parametrically on rigid free variables,
             // so normalize changed scopes using the bounded proof rather than free support.
-            if matches!(
-                node.is_unsatisfiable(
+            match node.is_unsatisfiable(
                     db,
                     env,
                     &mut storage,
@@ -1264,10 +1263,12 @@ impl<'db, 'c> ConstraintDiagram<'db, 'c> {
                     source_order,
                     Polarity::Negative,
                     SolutionLimits::bounded(SolutionBudget::default(), budget),
-                ),
-                Ok(true)
             ) {
-                return (ConstraintSet::always(builder), inferable);
+                Ok(true) => return (ConstraintSet::always(builder), inferable),
+                Err(ProjectionError::ConstructionBudgetExceeded) => {
+                    return (ConstraintSet::BudgetExceeded, inferable);
+                }
+                _ => {}
             }
         }
         (ConstraintSet::from_node(builder, node, source_order), inferable)
@@ -8161,7 +8162,7 @@ mod tests {
             Ok(Solutions::Unconstrained)
         );
         let storage = builder.storage.borrow();
-        let constraint = storage.interior_node_data(scoped.node).constraint;
+        let constraint = storage.interior_node_data(scoped.diagram().unwrap().node).constraint;
         let constraint = storage.constraint_data(constraint);
         assert_matches!(constraint, Constraint::Existential(_));
         let Constraint::Existential(existential) = constraint else {
@@ -8222,7 +8223,7 @@ mod tests {
         let args_only = quantify_constraint(db, body, TypeVarSet::from_typevars(db, [args]));
         {
             let storage = builder.storage.borrow();
-            let scoped_constraint = storage.interior_node_data(args_only.node).constraint;
+            let scoped_constraint = storage.interior_node_data(args_only.diagram().unwrap().node).constraint;
             let Constraint::Existential(existential) = storage.constraint_data(scoped_constraint)
             else {
                 panic!("expected a retained positional-component scope");

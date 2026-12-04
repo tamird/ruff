@@ -8362,7 +8362,7 @@ mod tests {
     const DELAYED_EXPANSION: u32 = crate::TAINTED_CYCLES + 2;
 
     #[salsa::tracked(
-        cycle_initial=|db, id, program, _, _| {
+        cycle_initial=|db, id, _, program, _, _| {
             let env = ProgramEnvironment::from_program(program);
             (0, Signature::new(Parameters::bottom(), Type::divergent(id).bottom_materialization(db, &env)))
         },

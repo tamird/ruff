@@ -284,7 +284,11 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         let path = original_node.path_assignments(db, env, storage, &source_orders);
         let captures = inferable.captured_typevars(db, storage, || path.discovered_constraints());
         let inferable = inferable.merge(db, captures);
-        let inferable_support = Support::from_typevar_set(db, storage, inferable);
+        let inferable_support = if inferable == TypeVarSet::All {
+            storage.node_support(original_node).cloned().unwrap_or_default()
+        } else {
+            Support::from_typevar_set(db, storage, inferable)
+        };
         let walker = Self {
             source_orders,
             original_node,
@@ -1830,9 +1834,9 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         // valid calls by treating those variables as fixed. Preserve the existing behavior whenever
         // a ParamSpec is inferable. See https://github.com/astral-sh/ty/issues/4508.
         if self
-            .inferable
-            .iter(db)
-            .any(|typevar| typevar.is_paramspec(db))
+            .inferable_support
+            .iter()
+            .any(|id| storage.typevar_data(id).is_paramspec(db))
         {
             return ControlFlow::Continue(Some(true));
         }
@@ -2987,15 +2991,26 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                     inner: None,
                 },
             };
+            let locals = TypeVarSet::from_typevars(
+                db,
+                self.positive_locals.iter().map(|id| storage.typevar_data(id)),
+            );
+            let inferable = if self.inferable == TypeVarSet::All {
+                TypeVarSet::from_typevars(
+                    db,
+                    storage.node_support(node)
+                        .into_iter()
+                        .flat_map(Support::iter)
+                        .map(|id| storage.typevar_data(id))
+                        .filter(|typevar| !typevar.is_inferable(db, locals)),
+                )
+            } else {
+                self.inferable
+            };
             pending.candidate.residual = Some(CandidateResidual {
                 relation,
-                locals: TypeVarSet::from_typevars(
-                    db,
-                    self.positive_locals
-                        .iter()
-                        .map(|id| storage.typevar_data(id)),
-                ),
-                inferable: self.inferable,
+                locals,
+                inferable,
                 unspecialized_type_var_policy: self.unspecialized_type_var_policy,
             });
         }

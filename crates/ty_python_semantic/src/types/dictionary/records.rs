@@ -448,7 +448,7 @@ def checksum(paths: list[str]) -> None:
                     return None;
                 }
                 index
-                    .use_def_map(&db, scope)
+                    .use_def_map(db, scope)
                     .bindings_at_use(use_id)
                     .find_map(|binding| {
                         let DefinitionState::Defined(definition) = binding.binding else {
