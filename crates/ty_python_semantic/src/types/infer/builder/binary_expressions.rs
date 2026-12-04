@@ -314,7 +314,11 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             // The result schema may give fresh values a different context from the left operand.
             candidate = self.speculate();
             let left_ty = candidate.infer_expression(left, TypeContext::default());
-            candidate.infer_typed_dict_literal_values(typed_dict, literal);
+            candidate.infer_typed_dict_literal_values(
+                typed_dict,
+                literal,
+                TypeContext::default(),
+            );
             // The literal's entries depend on this result schema, so inferring the root through
             // the expression cache would lose their context or cache it under a default key.
             let right_ty = candidate.infer_expression_uncached(right, TypeContext::default());

@@ -1544,10 +1544,9 @@ def _[F: Wrapper[Wrapper[Callable[[int], str]]]](callback: F):
     reveal_type(apply(callback))  # revealed: str
 ```
 
-## Unresolved `Self` overloads
+## Overloaded methods returning `Self`
 
-The inferred callable retains the argument types accepted by every overload, even when a `Self`
-dependency in one overload cannot be resolved.
+The inferred callable keeps the parameter types of both overloads.
 
 ```py
 from typing import Callable, Self, overload
@@ -1563,10 +1562,8 @@ class C:
     def method(self, value: int | str) -> "C":
         return self
 
-# TODO: Accept the callback without error.
-# error: [invalid-argument-type]
 method = identity(C.method)
-reveal_type(method)  # revealed: (C, int | str, /) -> C
+reveal_type(method)  # revealed: ((C, int, /) -> C) & ((C, str, /) -> C)
 
 class Sub(C): ...
 

@@ -580,7 +580,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             && self.can_infer_generic_typed_dict_constructor(class, arguments, call_expression_tcx);
 
         if !can_infer {
-            self.prepare_typed_dict_constructor(typed_dict, arguments, error_node);
+            self.prepare_typed_dict_constructor(
+                typed_dict,
+                arguments,
+                error_node,
+                TypeContext::default(),
+            );
         }
 
         let mut call_arguments = self.prepare_call_arguments(arguments);
@@ -595,7 +600,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
         if can_infer && !bindings.satisfies(|_| true) {
             self.context.mark_failed_call(call_expression);
-            self.prepare_typed_dict_constructor(typed_dict, arguments, error_node);
+            self.prepare_typed_dict_constructor(
+                typed_dict,
+                arguments,
+                error_node,
+                TypeContext::default(),
+            );
             return fallback_ty;
         }
 
@@ -734,17 +744,18 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         typed_dict: TypedDictType<'db>,
         arguments: &'expr ast::Arguments,
         error_node: AnyNodeRef<'expr>,
+        tcx: TypeContext<'db>,
     ) {
         let db = self.db();
         match TypedDictConstructorForm::from_arguments(arguments) {
             TypedDictConstructorForm::LiteralOnly(argument) => {
                 let target_ty = Type::TypedDict(typed_dict);
-                self.get_or_infer_expression(argument, TypeContext::preference(Some(target_ty)));
+                self.get_or_infer_expression(argument, tcx.with_expected_type(Some(target_ty)));
                 return;
             }
             TypedDictConstructorForm::SinglePositional(argument) => {
                 let target_ty = Type::TypedDict(typed_dict);
-                self.get_or_infer_expression(argument, TypeContext::preference(Some(target_ty)));
+                self.get_or_infer_expression(argument, tcx.with_expected_type(Some(target_ty)));
             }
             TypedDictConstructorForm::MixedPositionalAndKeywords => {
                 let unpacked_keyword_types =
@@ -763,11 +774,11 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 let target_ty = Type::TypedDict(positional_target);
                 self.get_or_infer_expression(
                     &arguments.args[0],
-                    TypeContext::preference(Some(target_ty)),
+                    tcx.with_expected_type(Some(target_ty)),
                 );
             }
             TypedDictConstructorForm::MixedLiteralAndKeywords(dict_expr) => {
-                self.infer_typed_dict_literal_values(typed_dict, dict_expr);
+                self.infer_typed_dict_literal_values(typed_dict, dict_expr, tcx);
                 self.store_expression_type(&arguments.args[0], Type::unknown());
             }
             TypedDictConstructorForm::KeywordOnly
@@ -775,7 +786,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             | TypedDictConstructorForm::MultiplePositionalArguments => {}
         }
 
-        self.complete_typed_dict_constructor(typed_dict, arguments, error_node);
+        self.complete_typed_dict_constructor(typed_dict, arguments, error_node, tcx);
     }
 
     /// Infer keyword values and validate a constructor after preparing its positional arguments.
@@ -784,13 +795,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         typed_dict: TypedDictType<'db>,
         arguments: &'expr ast::Arguments,
         error_node: AnyNodeRef<'expr>,
+        tcx: TypeContext<'db>,
     ) -> bool {
         if !arguments.keywords.is_empty() {
-            self.infer_typed_dict_constructor_keyword_values(
-                typed_dict,
-                arguments,
-                TypeContext::default(),
-            );
+            self.infer_typed_dict_constructor_keyword_values(typed_dict, arguments, tcx);
         }
 
         validate_typed_dict_constructor(
@@ -829,11 +837,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         &mut self,
         typed_dict: TypedDictType<'db>,
         dict_expr: &ast::ExprDict,
+        tcx: TypeContext<'db>,
     ) {
         let db = self.db();
         let env = self.program_environment();
         let key_tcx =
-            TypeContext::preference(self.typed_dict_key_expected_type(Type::TypedDict(typed_dict)));
+            tcx.with_expected_type(self.typed_dict_key_expected_type(Type::TypedDict(typed_dict)));
 
         for item in &dict_expr.items {
             let key_ty = item
@@ -843,10 +852,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             let value_tcx = if let Some(key) = key_ty.and_then(Type::as_string_literal)
                 && let Some(field) = typed_dict.item(self.db(), key.value(self.db()))
             {
-                TypeContext::preference(Some(field.declared_ty))
+                tcx.with_expected_type(Some(field.declared_ty))
             } else if let Some(key_ty) = key_ty {
                 if key_ty.is_assignable_to(db, env, KnownClass::Str.to_instance(db, env)) {
-                    TypeContext::preference(typed_dict.arbitrary_key_initialization_type(db, env))
+                    tcx.with_expected_type(typed_dict.arbitrary_key_initialization_type(db, env))
                 } else {
                     TypeContext::default()
                 }

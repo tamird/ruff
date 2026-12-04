@@ -92,13 +92,18 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     }
                 }
 
-                self.prepare_typed_dict_constructor(typed_dict, arguments, func.into());
+                self.prepare_typed_dict_constructor(
+                    typed_dict,
+                    arguments,
+                    func.into(),
+                    call_expression_tcx,
+                );
 
                 return Some(Type::TypedDict(typed_dict));
             }
         } else if let Some(Type::Union(union)) = typed_dict_context
             && arguments.args.is_empty()
-            && let Some(ty) = self.infer_dict_call_in_typed_dict_union(func, arguments, union)
+            && let Some(ty) = self.infer_dict_call_in_typed_dict_union(func, arguments, union, call_expression_tcx)
         {
             return Some(ty);
         }
@@ -170,6 +175,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         func: &ast::Expr,
         arguments: &ast::Arguments,
         union: UnionType<'db>,
+        tcx: TypeContext<'db>,
     ) -> Option<Type<'db>> {
         let db = self.db();
         let env = self.program_environment();
@@ -183,7 +189,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .filter_map(|ty| ty.as_typed_dict())
         {
             let mut candidate = self.speculate();
-            if candidate.complete_typed_dict_constructor(typed_dict, arguments, func.into()) {
+            if candidate.complete_typed_dict_constructor(typed_dict, arguments, func.into(), tcx) {
                 if first_match.is_none() {
                     first_match = Some((Type::TypedDict(typed_dict), candidate));
                 } else {
