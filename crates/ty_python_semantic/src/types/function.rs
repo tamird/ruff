@@ -365,7 +365,7 @@ impl<'db> OverloadLiteral<'db> {
     fn enclosing_class_definition(self, db: &'db dyn Db) -> Option<Definition<'db>> {
         let scope = self.body_scope(db);
         semantic_index(db, scope.program_file(db))
-            .class_definition_of_method(scope.file_scope_id(db))
+            .class_definition_of_method(db, scope.file_scope_id(db))
     }
 
     pub(crate) fn has_known_decorator(self, db: &dyn Db, decorator: FunctionDecorators) -> bool {
@@ -1925,7 +1925,7 @@ impl<'db> FunctionType<'db> {
     /// the defining module's environment is complete and frozen before invoking this query.
     #[salsa::tracked(
         returns(ref),
-        cycle_initial=|_, _, _| None,
+        cycle_initial=|_, _, _, _| None,
         heap_size=ruff_memory_usage::heap_size,
     )]
     pub(super) fn returned_dictionary_items(self, db: &'db dyn Db) -> Option<DictionaryItems<'db>> {

@@ -4649,6 +4649,7 @@ impl<'db> CallableBinding<'db> {
                             env,
                             declared_type.unwrap_or_else(|| parameter.annotated_type()),
                             constraints,
+                            inferable,
                         )
                         .is_never_satisfied_bounded(db, env, inferable)
                         .unwrap_or(false)
@@ -8211,7 +8212,7 @@ impl<'a, 'db> CallInference<'a, 'db> {
             {
                 contributions[relation.argument_index] = None;
             } else if let Some(contribution) = &mut contributions[relation.argument_index] {
-                contribution.intersect(db, constraints, builder.pending_constraints());
+                contribution.intersect(db, constraints.unlimited(), builder.pending_constraints());
             }
         }
         let mut prefix = Vec::with_capacity(contributions.len() + 1);
@@ -8219,7 +8220,7 @@ impl<'a, 'db> CallInference<'a, 'db> {
         for contribution in &contributions {
             let next =
                 prefix.last().copied().flatten().zip(*contribution).map(
-                    |(mut before, contribution)| before.intersect(db, constraints, contribution),
+                    |(mut before, contribution)| before.intersect(db, constraints.unlimited(), contribution),
                 );
             prefix.push(next);
         }
@@ -8227,7 +8228,7 @@ impl<'a, 'db> CallInference<'a, 'db> {
         for index in (0..contributions.len()).rev() {
             suffix[index] = contributions[index]
                 .zip(suffix[index + 1])
-                .map(|(mut contribution, after)| contribution.intersect(db, constraints, after));
+                .map(|(mut contribution, after)| contribution.intersect(db, constraints.unlimited(), after));
         }
         Some(PreparedArgumentEvidence {
             prefix,
@@ -8424,7 +8425,7 @@ impl<'a, 'db> CallInference<'a, 'db> {
                             (inference, selected, false)
                         }
                         Some(GenericSolution::Alternatives(inference, context)) => {
-                            let Ok(solution) = self.validate_return_type(inference, context) else {
+                            let Ok(solution) = self.validate_return_type(inference, context, true) else {
                                 continue;
                             };
                             solution
@@ -8776,15 +8777,13 @@ impl<'a, 'db> CallInference<'a, 'db> {
         };
 
         let key = solution_cache.and_then(|_| {
-            self.signature
-                .generic_context
-                .map(|generic_context| FreshCollectionSolutionKey {
-                    constraints: builder.pending_constraints().ordered_key(),
-                    generic_context,
-                    return_type: self.return_ty,
-                    type_context: self.call_expression_tcx,
-                    report_diagnostics: report_diagnostics.is_yes(),
-                })
+            Some(FreshCollectionSolutionKey {
+                constraints: builder.pending_constraints().ordered_key()?,
+                generic_context: self.signature.generic_context?,
+                return_type: self.return_ty,
+                type_context: self.call_expression_tcx,
+                report_diagnostics: report_diagnostics.is_yes(),
+            })
         });
         let cached = solution_cache.zip(key.as_ref()).and_then(|(cache, key)| {
             let mut cache = cache.last.borrow_mut();
@@ -10239,7 +10238,7 @@ impl<'db> PreparedArgumentEvidence<'db, '_> {
     ) -> Option<ConstraintSet<'db, 'borrow>> {
         let mut before = self.prefix.get(index)?.as_ref()?.reborrow();
         let after = self.suffix.get(index + 1)?.as_ref()?.reborrow();
-        Some(before.intersect(db, constraints, after))
+        Some(before.intersect(db, constraints.unlimited(), after))
     }
 }
 
@@ -11740,15 +11739,18 @@ impl<'db> Binding<'db> {
             .argument_type_context_specialization(db, env, None, constraints, tcx, CheckTypesMode::Provisional)
             .specialization;
         let specialization = inference.merged_specialization_with(db, |var, inferred| {
-            if !ambiguous.contains(&var) {
-                return ordinary.get(db, var);
-            }
-            let expected = initial.get(db, var)?;
-            if valid && (expected.is_dynamic() || expected.has_unspecialized_type_var(db, env)) {
-                inferred.or(Some(expected))
+            let projection = if !ambiguous.contains(&var) {
+                ordinary.get(db, var)
             } else {
-                Some(expected)
-            }
+                initial.get(db, var).map(|expected| {
+                    if valid && (expected.is_dynamic() || expected.has_unspecialized_type_var(db, env)) {
+                        inferred.unwrap_or(expected)
+                    } else {
+                        expected
+                    }
+                })
+            };
+            projection.map_or(TypeVarProjection::Inferred, TypeVarProjection::Override)
         });
         // If an argument needs to match the bare T, a list[T] sibling needs
         // the whole argument among its element types. Keep the ordinary hint
@@ -11949,6 +11951,7 @@ impl<'db> Binding<'db> {
                     argument_type: None,
                     expected_type: None,
                     provenance: InvalidArgumentTypeProvenance::Argument,
+                    keyword_presence: KeywordPresence::Unspecified,
                 }],
                 matched: true,
             })

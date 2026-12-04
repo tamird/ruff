@@ -260,7 +260,7 @@ impl<'db> OverloadBodyView<'db> {
                         let reachability = ReachabilityEvaluationCache::new(
                             scope,
                             index
-                                .use_def_map(scope.file_scope_id(self.db))
+                                .use_def_map(self.db, scope.file_scope_id(self.db))
                                 .reachability_constraints(),
                         )
                         .with_body_domain(Some(self.domain));
@@ -600,7 +600,7 @@ fn project_body_parameters<'db>(
     let kwargs_definition = source_parameters
         .kwarg
         .as_deref()
-        .map(|parameter| index.expect_single_definition(parameter));
+        .map(|parameter| index.expect_single_definition(db, parameter));
     let mut may_be_omitted = vec![true; source_parameters.len()];
     for (parameter, index) in overload.parameters().iter().zip(&positional) {
         may_be_omitted[*index] = parameter.has_default();
@@ -611,7 +611,7 @@ fn project_body_parameters<'db>(
         .enumerate()
         .zip_eq(may_be_omitted)
         .map(|((source_index, source_parameter), omitted)| {
-            let definition = index.expect_single_definition(source_parameter.as_parameter());
+            let definition = index.expect_single_definition(db, source_parameter.as_parameter());
             if Some(definition) == kwargs_definition {
                 let mut captured = None;
                 let mut entry = keyword_arguments_type(
@@ -730,7 +730,7 @@ fn supported_body(
         let scope = index.scope_id(index.expression_scope_id(&ast::ExprRef::Name(name)));
         let module = parsed_module(db, file.python_file(db)).load(db);
         let mut bindings = index
-            .use_def_map(scope.file_scope_id(db))
+            .use_def_map(db, scope.file_scope_id(db))
             .bindings_at_use(name.scoped_use_id(db, file))
             .peekable();
         bindings.peek().is_some()
@@ -1253,7 +1253,7 @@ fn supported_body(
                 {
                     if let Some(expression) = annotation.expression() {
                         let definition = semantic_index(db, function.program_file(db))
-                            .expect_single_definition(name);
+                            .expect_single_definition(db, name);
                         if infer_definition_types(db, definition)
                             .try_expression_type(expression)
                             .is_some_and(|ty| ty.is_typealias_special_form())
@@ -1303,7 +1303,7 @@ fn supported_body(
         .body_scope(db)
         .file_scope_id(db);
     let places = index.place_table(scope);
-    let use_def = index.use_def_map(scope);
+    let use_def = index.use_def_map(db, scope);
     let locals: Vec<_> = places
         .symbols()
         .filter(|symbol| symbol.is_local())
@@ -1331,7 +1331,7 @@ fn supported_body(
         && node.parameters.kwarg.as_deref().is_none_or(|kwargs| {
             !crate::types::dictionary::contents::has_value_exposure(
                 db,
-                index.expect_single_definition(kwargs),
+                index.expect_single_definition(db, kwargs),
             )
         })
 }
@@ -1349,7 +1349,7 @@ fn infer_body_scope<'db>(
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|_, id, _, _| ScopeInference::cycle_initial(Type::divergent(id)),
+    cycle_initial=|_, id, _, _, _| ScopeInference::cycle_initial(Type::divergent(id)),
     cycle_fn=|db, cycle, previous: &ScopeInference<'db>, inference: ScopeInference<'db>, input: InferScope<'db>, _| {
         let (scope, _) = input.into_inner(db);
         inference.cycle_normalized(db, &ProgramEnvironment::from_scope(scope), previous, cycle)
@@ -1366,7 +1366,7 @@ pub(super) fn infer_body_scope_region<'db>(
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|_, id, _, _| super::UnpackResult::cycle_initial(Type::divergent(id)),
+    cycle_initial=|_, id, _, _, _| super::UnpackResult::cycle_initial(Type::divergent(id)),
     cycle_fn=|db, cycle, previous: &super::UnpackResult<'db>, result: super::UnpackResult<'db>, unpack: ty_python_core::unpack::Unpack<'db>, _| {
         result.cycle_normalized(db, &ProgramEnvironment::from_file(unpack.program_file(db)), previous, cycle)
     },
@@ -1382,7 +1382,7 @@ pub(super) fn infer_body_unpack<'db>(
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|db, id, definition: Definition<'db>, _| DefinitionInference::cycle_initial(db, definition, Type::divergent(id)),
+    cycle_initial=|db, id, definition: Definition<'db>, _, _| DefinitionInference::cycle_initial(db, definition, Type::divergent(id)),
     cycle_fn=|db, cycle, previous: &DefinitionInference<'db>, inference: DefinitionInference<'db>, definition: Definition<'db>, _| inference.cycle_normalized(db, previous, cycle, definition),
     heap_size=ruff_memory_usage::heap_size
 )]
@@ -1396,7 +1396,7 @@ pub(super) fn infer_body_definition<'db>(
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|db, id, input: InferExpression<'db>, _| super::expression_cycle_initial(db, id, input),
+    cycle_initial=|db, id, input: InferExpression<'db>, _, _| super::expression_cycle_initial(db, id, input),
     cycle_fn=|db, cycle, previous: &ExpressionInference<'db>, inference: ExpressionInference<'db>, input: InferExpression<'db>, _| {
         let (expression, _) = input.into_inner(db);
         inference.cycle_normalized(db, &ProgramEnvironment::from_scope(expression.scope(db)), previous, cycle)
@@ -1413,7 +1413,7 @@ pub(super) fn infer_body_expression<'db>(
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|db, id, statement: StatementInner<'db>, _| StatementInferenceInner::cycle_initial(statement.scope(db), Type::divergent(id)),
+    cycle_initial=|db, id, statement: StatementInner<'db>, _, _| StatementInferenceInner::cycle_initial(statement.scope(db), Type::divergent(id)),
     cycle_fn=|db, cycle, previous: &StatementInferenceInner<'db>, inference: StatementInferenceInner<'db>, statement: StatementInner<'db>, _| {
         inference.cycle_normalized(db, &ProgramEnvironment::from_file(statement.program_file(db)), previous, cycle)
     },

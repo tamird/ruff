@@ -8693,7 +8693,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return None;
         }
         let places = place_table(db, scope);
-        let use_def = self.index.use_def_map(scope.file_scope_id(db));
+        let use_def = self.index.use_def_map(db, scope.file_scope_id(db));
         let mut names = Vec::with_capacity(elements.len());
         let mut tag = None;
         for (position, element) in elements.iter().enumerate() {
@@ -8934,7 +8934,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let [ast::Expr::Name(name)] = assignment.targets.as_slice() else {
             return None;
         };
-        let definition = self.index.try_definition(name)?;
+        let definition = self.index.try_definition(db, name)?;
         let returned =
             self.index
                 .constraining_collection_uses(definition)
@@ -10482,7 +10482,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn infer_named_expression(&mut self, named: &ast::ExprNamed) -> Type<'db> {
         // See https://peps.python.org/pep-0572/#differences-between-assignment-expressions-and-assignment-statements
         if named.target.is_name_expr() && !self.in_detached_annotation() {
-            let definition = self.index.expect_single_definition(named);
+            let definition = self.index.expect_single_definition(self.db(), named);
             let result = infer_definition_types(self.db(), definition);
             self.extend_definition(definition, result);
             result.binding_type(definition)
@@ -14847,7 +14847,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         // We never infer types for functions with an explicit return type annotation
         if SourceAnnotation::function_return(db, self.program_file(), function).is_some()
-            || db.provided_function_is_builtin(self.index.expect_single_definition(function))
+            || db.provided_function_is_builtin(self.index.expect_single_definition(self.db(), function))
         {
             return None;
         }

@@ -355,26 +355,23 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         path: &mut PathAssignments,
         atoms: &[AtomicConstraintId],
     ) -> ControlFlow<ProjectionError, bool> {
-        ControlFlow::Continue(atoms.iter().all(|atom| {
-            path.assume(
+        for atom in atoms {
+            if !path.assume(
                 db,
                 env,
                 storage,
                 self.inferable,
                 atom.when_false(),
                 self.unspecialized_type_var_policy,
-            )
-        }) && self
-            .pending_candidate_solution(
-                db,
-                env,
-                storage,
-                path,
-                self.inferable,
-                &Support::default(),
-                None,
-            )
-            .is_some())
+                self.limits.construction,
+            ).continue_ok()? {
+                return ControlFlow::Continue(false);
+            }
+        }
+        let candidate = self.pending_candidate_solution(
+            db, env, storage, path, self.inferable, &Support::default(), None,
+        )?;
+        ControlFlow::Continue(candidate.is_some())
     }
 
     pub(super) fn is_never_satisfied(
@@ -457,7 +454,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                     Self::constrained_assignments(path)
                         .chain(validations.into_iter().flat_map(Validations::constraints))
                         .map(AtomicConstraintId::into_inner),
-                );
+                )?;
                 if let Some(node_support) = storage.node_support(node)
                     && visible_typevars.overlaps_with(node_support)
                 {
@@ -486,6 +483,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             },
             &|this, storage, path| {
                 let satisfied = Cell::new(false);
+                let initially_pending = this.pending.len();
                 this.validate_satisfied_path(
                     db,
                     env,
@@ -499,6 +497,10 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                         ControlFlow::Continue(())
                     },
                 )?;
+
+                if let Some(remaining) = &mut this.remaining_valid {
+                    *remaining = remaining.saturating_sub(this.pending.len() - initially_pending);
+                }
 
                 // If this path is not satisfied, we want to identify which particular upper
                 // bounds or constraints were violated. To do that, we have to re-check this
@@ -643,13 +645,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         prune_path: &PrunePath<'_, 'db, 'budget, Break>,
         process_satisfied: &ProcessSatisfied<'_, 'db, 'budget, Break>,
     ) -> ControlFlow<Break> {
-        // Validation can retract tentative candidates while choosing a declared
-        // constraint. Only stop between nodes, once the whole terminal is validated.
-        if self.find_first_valid
-            && self.pending.last().is_some_and(|pending| {
-                matches!(pending.candidate.validity, SolutionValidity::Valid)
-            })
-        {
+        if self.remaining_valid == Some(0) {
             return ControlFlow::Continue(());
         }
         self.limits.visit_node().map_break(Break::Limits)?;
@@ -901,7 +897,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                                 this.inferable,
                                 &path.quantified_typevars,
                                 None,
-                            )
+                            )?
                             .is_some()
                         {
                             // break when we find the first solution
@@ -996,7 +992,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                             this.inferable,
                             &path.quantified_typevars,
                             None,
-                        )
+                        )?
                         .is_some();
                     bool_into_break(has_solution)
                 },
@@ -1037,7 +1033,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn visit_atomic_constraint_and_then<B>(
+    fn visit_atomic_constraint_and_then<B: From<ProjectionError>>(
         &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -1116,7 +1112,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
 
     /// Visits one of the outgoing edges from a BDD node.
     #[expect(clippy::too_many_arguments)]
-    fn visit_atomic_edge_and_then<B>(
+    fn visit_atomic_edge_and_then<B: From<ProjectionError>>(
         &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -1135,20 +1131,21 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             return ControlFlow::Continue(());
         }
 
-        path.walk_edge(
+        continue_if_ok(path.walk_edge(
             db,
             env,
             storage,
             self.inferable,
             assignment,
             self.unspecialized_type_var_policy,
+            self.limits.construction,
             |storage, path, _new_range, found_conflict| {
                 if found_conflict {
                     return ControlFlow::Continue(());
                 }
                 process_node(self, storage, path, polarity, child)
             },
-        )
+        ))?
     }
 
     fn finish_satisfiability_query(
@@ -1496,7 +1493,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                                     locals,
                                     &Support::default(),
                                     None,
-                                ) else {
+                                )? else {
                                     return ControlFlow::Continue(());
                                 };
                                 this.limits.satisfied_path().map_break(Break::Limits)?;
@@ -1608,6 +1605,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                         replay
                     }
                 };
+                let replay = replay.diagram().ok()?;
                 Some((replay.node, replay.source_order))
             })();
             *storage = builder.storage.into_inner();
@@ -1746,13 +1744,14 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             );
         };
         self.source_orders.insert(*constraint);
-        path.walk_edge(
+        continue_if_ok(path.walk_edge(
             db,
             env,
             storage,
             self.inferable,
             constraint.when_true(),
             self.unspecialized_type_var_policy,
+            self.limits.construction,
             |storage, path, _new_range, found_conflict| {
                 if !found_conflict {
                     self.visit_constraints_and_then(
@@ -1766,7 +1765,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 }
                 ControlFlow::Continue(())
             },
-        )
+        ))?
     }
 
     fn candidate_evidence<B: From<ProjectionError>>(
@@ -1838,7 +1837,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         {
             return ControlFlow::Continue(Some(true));
         }
-        let mut lower_bounds = SmallVec::<[(usize, Type<'db>); 4]>::new();
+        let mut lower_bounds = SmallVec::<[(AtomicConstraintId, Type<'db>); 4]>::new();
         let mut has_lower_inference = false;
         let mut has_symbolic_lower = false;
         // Inference or mixed lower bounds determine whether a solution is chosen, but validity
@@ -1887,7 +1886,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
 
         // Neither side contains a variable still being inferred. Retain constraints on
         // caller-fixed variables instead of using eager compatibility for this proof.
-        let relation = lower.when_constraint_set_assignable_to_owned(db, env, bound);
+        let relation = lower.when_constraint_set_assignable_to_owned(db, env, bound, TypeVarSet::None);
         let (node, source_order) =
             continue_if_ok(storage.load(db, env, &relation, self.limits.construction))?;
         if node == ALWAYS_TRUE {
@@ -2277,7 +2276,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             let check_candidate: &ProcessSatisfied<'_, 'db, 'budget, Break> =
                 &|this, storage, path| {
                     if this
-                        .pending_candidate_solution(db, env, storage, path, None)?
+                        .pending_candidate_solution(db, env, storage, path, this.inferable, &path.quantified_typevars, None)?
                         .is_some()
                     {
                         satisfied.set(true);
@@ -2323,7 +2322,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 ConstraintProvenance::VALIDITY,
                 bound_typevar,
                 witness,
-            );
+            )?;
             let equality = storage.intern_atomic_constraint(db, env, equality.into());
             this.visit_constraints_and_then(
                 db,
@@ -2459,7 +2458,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                                             this.inferable,
                                             &path.quantified_typevars,
                                             None,
-                                        );
+                                        )?;
                                         if solution.is_some() {
                                             satisfied.set(true);
                                         }
@@ -2960,7 +2959,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             self.inferable,
             &path.quantified_typevars,
             None,
-        ) else {
+        )? else {
             return ControlFlow::Continue(false);
         };
         self.limits.satisfied_path().map_break(Break::Limits)?;
@@ -3051,7 +3050,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                             this.inferable,
                             &path.quantified_typevars,
                             None,
-                        );
+                        )?;
                         if pending.is_some() {
                             satisfied.set(true);
                         }
@@ -3113,7 +3112,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                                 this.inferable,
                                 &path.quantified_typevars,
                                 None,
-                            );
+                            )?;
                             if pending.is_some() {
                                 satisfied.set(true);
                             }
@@ -3155,7 +3154,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             self.inferable,
             &path.quantified_typevars,
             Some(&violations),
-        ) {
+        )? {
             self.limits.satisfied_path().map_break(Break::Limits)?;
             self.pending.push(pending);
         }
@@ -3304,6 +3303,7 @@ impl<'db> Validations<'db> {
                 &mut dependencies,
                 &mut seen,
                 bound_typevar,
+                TypeVarSet::None,
             );
         }
         result

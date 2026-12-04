@@ -292,7 +292,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
         let use_def = self
             .index
-            .use_def_map(self.scope().file_scope_id(self.db()));
+            .use_def_map(self.db(), self.scope().file_scope_id(self.db()));
         use_def.range_reachability().any(|(entry_range, path)| {
             entry_range.contains_range(range)
                 && use_def

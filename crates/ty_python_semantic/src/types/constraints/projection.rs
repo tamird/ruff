@@ -28,6 +28,7 @@ pub(super) struct ProjectionKey<'db> {
     diagnostics: ReportDiagnostics,
 }
 
+#[derive(Debug)]
 pub(super) struct CachedProjection<'db> {
     key: ProjectionKey<'db>,
     candidates: CandidateSolutions<'db>,

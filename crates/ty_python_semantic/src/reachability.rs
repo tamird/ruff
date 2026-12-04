@@ -740,7 +740,7 @@ fn analyze_non_terminal_call_range<'db>(
 
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _, _, _, _| (),
+    cycle_initial = |_, _, _, _, _, _, _| (),
     heap_size = get_size2::GetSize::get_heap_size
 )]
 fn analyze_body_non_terminal_call_range<'db>(
@@ -1088,7 +1088,7 @@ fn evaluate_reachability_checkpoint<'db>(
 
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _, _, _, _| ReachabilitySegment::Complete(Truthiness::Ambiguous),
+    cycle_initial = |_, _, _, _, _, _, _| ReachabilitySegment::Complete(Truthiness::Ambiguous),
     heap_size = get_size2::GetSize::get_heap_size
 )]
 fn evaluate_body_reachability_checkpoint<'db>(
@@ -1308,7 +1308,7 @@ fn evaluate_projected_narrowing_checkpoint<'db>(
 
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, id, _, _, _, _, _| ProjectedNarrowingCheckpoint::Narrowed(Type::divergent(id)),
+    cycle_initial = |_, id, _, _, _, _, _, _| ProjectedNarrowingCheckpoint::Narrowed(Type::divergent(id)),
     cycle_fn = |db: &'db dyn Db, cycle, previous: &ProjectedNarrowingCheckpoint<'db>, result: ProjectedNarrowingCheckpoint<'db>, scope: ScopeId<'db>, _, _, base_ty, _| {
         result.cycle_normalized(db, scope, *previous, base_ty, cycle)
     },
@@ -2138,7 +2138,7 @@ fn analyze_non_terminal_call<'db>(
 
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _, _| Truthiness::AlwaysTrue,
+    cycle_initial = |_, _, _, _, _| Truthiness::AlwaysTrue,
     cycle_fn = |_, cycle: &salsa::Cycle, previous: &Truthiness, result: Truthiness, _, _| {
         normalize_non_terminal_call_cycle(cycle, *previous, result)
     },
@@ -2283,7 +2283,7 @@ fn context_manager_suppresses<'db>(
 
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _, _| false,
+    cycle_initial = |_, _, _, _, _| false,
     cycle_fn = |_, cycle: &salsa::Cycle, previous: &bool, result: bool, _, _| {
         // Once the tainted iterations have resolved, losing a proof restores occurrence-local
         // reachability permanently for this cycle. Type widening alone cannot ensure convergence.
@@ -2305,7 +2305,7 @@ fn analyze_stable_boolean_guard<'db>(
 
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _, _, _| false,
+    cycle_initial = |_, _, _, _, _, _| false,
     cycle_fn = |_, cycle: &salsa::Cycle, previous: &bool, result: bool, _, _, _| {
         if cycle.iteration() > crate::TAINTED_CYCLES {
             *previous && result
@@ -2644,12 +2644,14 @@ pub(crate) fn evaluate_reachability_assuming_boolean<'db>(
                 let record = |BindingWithConstraints {
                                   binding,
                                   binding_order,
+                                  kind,
                                   narrowing_constraint,
                                   reachability_constraint,
                               }| {
                     (
                         binding,
                         binding_order,
+                        kind,
                         narrowing_constraint.constraint(),
                         reachability_constraint,
                     )

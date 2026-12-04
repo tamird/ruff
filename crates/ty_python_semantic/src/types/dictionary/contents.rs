@@ -575,7 +575,7 @@ impl<'db> Contents<'db> {
 
 #[salsa::tracked(
     returns(clone),
-    cycle_initial=|_, _, _| Contents::new(ContentsValue::Pending),
+    cycle_initial=|_, _, _, _| Contents::new(ContentsValue::Pending),
     cycle_fn=|db, cycle, previous: &Contents<'db>, result: Contents<'db>, definition: Definition<'db>| {
         result.cycle_normalized(db, previous, cycle, definition)
     },
@@ -587,7 +587,7 @@ fn definition_contents<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Con
 
 #[salsa::tracked(
     returns(clone),
-    cycle_initial=|_, _, _, _| Contents::new(ContentsValue::Pending),
+    cycle_initial=|_, _, _, _, _| Contents::new(ContentsValue::Pending),
     cycle_fn=|db, cycle, previous: &Contents<'db>, result: Contents<'db>, definition: Definition<'db>, _| {
         result.cycle_normalized(db, previous, cycle, definition)
     },
@@ -622,7 +622,7 @@ fn infer_definition_contents<'db>(
     let scope = definition.scope(db);
     let env = ProgramEnvironment::from_scope(scope);
     let index = semantic_index(db, scope.program_file(db));
-    let use_def = index.use_def_map(scope.file_scope_id(db));
+    let use_def = index.use_def_map(db, scope.file_scope_id(db));
     let reachability = ReachabilityEvaluationCache::new(scope, use_def.reachability_constraints())
         .with_body_domain(domain.filter(|domain| domain.contains_scope(db, scope)));
 
@@ -760,7 +760,7 @@ fn capture_preserves_contents<'db>(
         return false;
     };
     let scope = nested_scope.to_scope_id(db, file);
-    let use_def = index.use_def_map(nested_scope);
+    let use_def = index.use_def_map(db, nested_scope);
     let reachability = ReachabilityEvaluationCache::new(scope, use_def.reachability_constraints());
     // This inventory retains earlier operations even when a later binding shadows them.
     let mut bindings = use_def.reachable_bindings(place);
@@ -992,7 +992,7 @@ fn initial_contents<'db>(
         // A constructor establishes allocation even when its keys cannot be enumerated.
         mapping.builtin |= builtin_allocation;
         if PlaceExpr::try_from_expr(value).is_some() {
-            let use_def = index.use_def_map(scope.file_scope_id(db));
+            let use_def = index.use_def_map(db, scope.file_scope_id(db));
             let cache = ReachabilityEvaluationCache::new(scope, use_def.reachability_constraints())
                 .with_body_domain(domain.filter(|domain| domain.contains_scope(db, scope)));
             match snapshot_contents(db, scope, value, value.into(), bound_type, &cache) {
@@ -1115,7 +1115,7 @@ fn frozen_export_contents<'db>(
     let table = index.place_table(scope.file_scope_id(db));
     let symbol = table.symbol_id(name)?;
     let contents = table.contents_place(symbol.into())?;
-    let use_def = index.use_def_map(scope.file_scope_id(db));
+    let use_def = index.use_def_map(db, scope.file_scope_id(db));
     let reachability = ReachabilityEvaluationCache::new(scope, use_def.reachability_constraints());
     let Contents { value, captured: _ } = from_bindings(
         db,
@@ -1131,7 +1131,7 @@ fn frozen_export_contents<'db>(
 /// replaced by its initializer snapshot.
 #[salsa::tracked(
     returns(clone),
-    cycle_initial=|_, _, _, _, _| ContentsValue::Pending,
+    cycle_initial=|_, _, _, _, _, _| ContentsValue::Pending,
     cycle_fn=|db, cycle, previous: &ContentsValue<'db>, result: ContentsValue<'db>, file: ProgramFile<'db>, _, _| {
         result.cycle_normalized(db, &ProgramEnvironment::from_file(file), previous, cycle)
     },
@@ -1158,7 +1158,7 @@ fn frozen_exported_field_contents<'db>(
         if table.symbol(holder).is_reassigned() {
             return None;
         }
-        let use_def = index.use_def_map(scope.file_scope_id(db));
+        let use_def = index.use_def_map(db, scope.file_scope_id(db));
         let mut bindings = use_def.end_of_scope_bindings(holder.into());
         let definition = bindings.next()?.binding.definition()?;
         if bindings.next().is_some() || definition.scope(db) != scope {
@@ -1622,7 +1622,7 @@ fn operation_contents<'db>(
     let env = ProgramEnvironment::from_scope(scope);
     mapping_transfer(db, definition, receiver, effect, domain).apply(db, &env, || {
         let index = semantic_index(db, scope.program_file(db));
-        let use_def = index.use_def_map(scope.file_scope_id(db));
+        let use_def = index.use_def_map(db, scope.file_scope_id(db));
         let cache = ReachabilityEvaluationCache::new(scope, use_def.reachability_constraints())
             .with_body_domain(domain.filter(|domain| domain.contains_scope(db, scope)));
         from_bindings(
@@ -1765,7 +1765,7 @@ fn call_preserves_contents<'db>(
 pub(crate) fn has_value_exposure(db: &dyn Db, parameter: Definition<'_>) -> bool {
     let scope = parameter.scope(db);
     let index = semantic_index(db, scope.program_file(db));
-    let use_def = index.use_def_map(scope.file_scope_id(db));
+    let use_def = index.use_def_map(db, scope.file_scope_id(db));
     let place = use_def
         .definitions_with_usage()
         .find_map(|(_, definition, _)| {
@@ -1825,7 +1825,7 @@ fn mapping_transfer<'db>(
             | DictionaryContentsEffect::ProjectedCall(_)
     ) {
         let index = semantic_index(db, file);
-        let use_def = index.use_def_map(scope.file_scope_id(db));
+        let use_def = index.use_def_map(db, scope.file_scope_id(db));
         let cache = ReachabilityEvaluationCache::new(scope, use_def.reachability_constraints())
             .with_body_domain(domain.filter(|domain| domain.contains_scope(db, scope)));
         match from_bindings(
@@ -2286,7 +2286,7 @@ fn saved_read_preserved<'db>(
     let Some(current_use) = index.try_expression_use_id(current.into()) else {
         return KeyPreservation::Changed;
     };
-    let use_def = index.use_def_map(scope.file_scope_id(db));
+    let use_def = index.use_def_map(db, scope.file_scope_id(db));
     let Some(original) = use_def.multi_bindings_at_use(original_use, place) else {
         return KeyPreservation::Changed;
     };
@@ -2354,7 +2354,7 @@ fn parent_allows_seed<'db>(
     let Some(use_id) = index.try_expression_use_id(receiver.into()) else {
         return KeyPreservation::Changed;
     };
-    let use_def = index.use_def_map(scope.file_scope_id(db));
+    let use_def = index.use_def_map(db, scope.file_scope_id(db));
     let Some(bindings) = use_def.multi_bindings_at_use(use_id, place) else {
         return KeyPreservation::Changed;
     };
@@ -2375,7 +2375,7 @@ fn check_contents_history<'db>(
     domain: Option<FunctionBodyDomain<'db>>,
 ) -> KeyPreservation {
     let index = semantic_index(db, scope.program_file(db));
-    let use_def = index.use_def_map(scope.file_scope_id(db));
+    let use_def = index.use_def_map(db, scope.file_scope_id(db));
     let mut visited = FxHashSet::default();
     let mut provisional = false;
     while let Some(binding) = pending.pop() {
@@ -2603,7 +2603,7 @@ pub(crate) fn unchanged_allocation_at_snapshot<'db>(
     let Some(use_id) = index.try_expression_use_id(snapshot) else {
         return false;
     };
-    let use_def = index.use_def_map(scope.file_scope_id(db));
+    let use_def = index.use_def_map(db, scope.file_scope_id(db));
     let Some(bindings) = use_def.multi_bindings_at_use(use_id, place) else {
         return false;
     };
@@ -2723,7 +2723,7 @@ pub(super) fn unpacked_keyword<'db>(
     let child = table.contents_place(key)?;
     let use_id = index.try_expression_use_id(call.into())?;
     let bindings = index
-        .use_def_map(scope.file_scope_id(db))
+        .use_def_map(db, scope.file_scope_id(db))
         .multi_bindings_at_use(use_id, child)?;
     let Contents {
         value: ContentsValue::Mapping(mut mapping),
@@ -2759,7 +2759,7 @@ fn retained_field_contents<'db>(
     if !holder_symbol.is_local() || holder_symbol.is_reassigned() {
         return None;
     }
-    let use_def = index.use_def_map(scope.file_scope_id(db));
+    let use_def = index.use_def_map(db, scope.file_scope_id(db));
     let holder_use = index.try_expression_use_id(attribute.value.as_ref().into())?;
     let mut bindings = use_def.bindings_at_use(holder_use);
     let definition = bindings.next()?.binding.definition()?;
@@ -2866,7 +2866,7 @@ fn retained_source_contents<'db>(
 ) -> Option<ContentsValue<'db>> {
     let index = semantic_index(db, scope.program_file(db));
     let table = index.place_table(scope.file_scope_id(db));
-    let use_def = index.use_def_map(scope.file_scope_id(db));
+    let use_def = index.use_def_map(db, scope.file_scope_id(db));
     let source_contents = table.place_id(&PlaceExpr::contents(source)?)?;
     let call_use = index.try_expression_use_id(call.into())?;
     let before = use_def.multi_bindings_at_use(call_use, source_contents)?;
@@ -3030,7 +3030,7 @@ pub(crate) fn fresh_argument_items<'db>(
     if target.id != name.id || !symbol.is_local() || symbol.is_reassigned() {
         return None;
     }
-    let [definition] = index.try_definitions(target.into())? else {
+    let [definition] = index.try_definitions(db, target.into())? else {
         return None;
     };
     let ContentsValue::Mapping(mut mapping) =
@@ -3078,7 +3078,7 @@ pub(crate) fn retained_argument_items<'db>(
     let table = index.place_table(scope.file_scope_id(db));
     let contents_place = table.place_id(&PlaceExpr::contents(expression)?)?;
     let use_id = index.try_expression_use_id(expression.into())?;
-    let use_def = index.use_def_map(scope.file_scope_id(db));
+    let use_def = index.use_def_map(db, scope.file_scope_id(db));
     let mut source_bindings = use_def.bindings_at_use(use_id);
     let source_definition = source_bindings.next()?.binding.definition()?;
     if source_bindings.next().is_some() || source_definition.scope(db) != scope {
@@ -3267,7 +3267,7 @@ pub(super) fn snapshot_contents<'db>(
             .place_table(scope.file_scope_id(db))
             .place_id(&place)?;
         let use_id = index.try_expression_use_id(snapshot)?;
-        let use_def = index.use_def_map(scope.file_scope_id(db));
+        let use_def = index.use_def_map(db, scope.file_scope_id(db));
         // A nested scope can replace a captured binding with another dictionary. Its
         // alternative type survives ordinary inference but has no local contents seed.
         if !explicit_typed_dict

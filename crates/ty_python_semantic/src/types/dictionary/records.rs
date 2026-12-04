@@ -28,7 +28,7 @@ fn local_binding<'db>(
         return None;
     }
     let use_id = index.try_expression_use_id(name.into())?;
-    let mut bindings = index.use_def_map(scope).bindings_at_use(use_id);
+    let mut bindings = index.use_def_map(db, scope).bindings_at_use(use_id);
     let DefinitionState::Defined(definition) = bindings.next()?.binding else {
         return None;
     };
@@ -64,7 +64,7 @@ fn producers<'db, 'ast>(
     let function = index.scope(file_scope).node().as_function()?;
     let function = function.node(module);
     let table = index.place_table(file_scope);
-    let use_def = index.use_def_map(file_scope);
+    let use_def = index.use_def_map(db, file_scope);
     let DefinitionKind::Assignment(assignment) = definition.kind(db) else {
         return None;
     };
@@ -313,7 +313,7 @@ pub(super) fn for_target<'db>(db: &'db dyn Db, definition: Definition<'db>) -> C
 
 #[salsa::tracked(
     returns(clone),
-    cycle_initial=|_, _, _| ContentsValue::Pending,
+    cycle_initial=|_, _, _, _| ContentsValue::Pending,
     cycle_fn=|db, cycle, previous: &ContentsValue<'db>, result: ContentsValue<'db>, definition: Definition<'db>| {
         result.cycle_normalized(db, &ProgramEnvironment::from_definition(definition), previous, cycle)
     },

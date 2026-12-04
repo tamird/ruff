@@ -3268,7 +3268,7 @@ impl<'db> Type<'db> {
             .iter_mro(db)
             .filter_map(ClassBase::into_class)
             .find_map(|base| {
-                let (class, specialization) = base.static_class_literal(db)?;
+                let (class, specialization) = base.static_class_literal_and_specialization(db)?;
                 if class == expected_class {
                     specialization
                 } else {
@@ -9444,7 +9444,7 @@ impl<'db> Type<'db> {
         }
 
         if let Type::ModuleLiteral(module) = self {
-            return (module.try_module_getattr(db, env, name), false);
+            return (module.member_lookup(db).try_module_getattr(db, env, name), false);
         }
 
         let name_type = Type::string_literal(db, name);
@@ -13634,8 +13634,9 @@ impl<'db> ModuleLiteralType<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         name: &str,
+        policy: MemberLookupPolicy,
     ) -> MemberLookupResult<'db> {
-        self.member_lookup(db).static_member(db, env, name)
+        self.member_lookup(db).static_member(db, env, name, policy)
     }
 
     fn member_lookup(self, db: &'db dyn Db) -> ModuleMemberLookup<'db> {

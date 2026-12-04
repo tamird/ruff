@@ -422,7 +422,7 @@ pub(crate) fn is_stable_boolean_guard<'db>(
     // or for locals that a callback can rebind. Inspect complete raw history, including writers
     // after this use, before semantic reachability has a chance to hide such alternatives.
     if index
-        .use_def_map(scope.file_scope_id(db))
+        .use_def_map(db, scope.file_scope_id(db))
         .reachable_symbol_bindings(symbol)
         .any(|binding| {
             binding.binding.definition().is_some_and(|definition| {
@@ -458,7 +458,7 @@ pub(crate) fn is_stable_boolean_guard<'db>(
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|_, _, _, _| ExpressionNarrowingConstraints::Provisional,
+    cycle_initial=|_, _, _, _, _| ExpressionNarrowingConstraints::Provisional,
     heap_size=ruff_memory_usage::heap_size,
 )]
 fn successful_subscript_constraints<'db>(
@@ -471,7 +471,7 @@ fn successful_subscript_constraints<'db>(
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|_, _, _, _, _| ExpressionNarrowingConstraints::Provisional,
+    cycle_initial=|_, _, _, _, _, _| ExpressionNarrowingConstraints::Provisional,
     heap_size=ruff_memory_usage::heap_size,
 )]
 fn successful_body_subscript_constraints<'db>(
@@ -531,7 +531,7 @@ fn infer_successful_subscript_constraints<'db>(
     // __getitem__ can invoke a callback that rebinds this local. Its successful return then
     // describes the old object, not necessarily the receiver's continuing binding.
     if index
-        .use_def_map(scope.file_scope_id(db))
+        .use_def_map(db, scope.file_scope_id(db))
         .reachable_symbol_bindings(symbol)
         .any(|binding| {
             binding.binding.definition().is_some_and(|definition| {
@@ -622,7 +622,7 @@ fn all_narrowing_constraints_for_expression<'db>(
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|_, _, _, _| ExpressionNarrowingConstraints::Inferred { positive: None, negative: None },
+    cycle_initial=|_, _, _, _, _| ExpressionNarrowingConstraints::Inferred { positive: None, negative: None },
     heap_size=ruff_memory_usage::heap_size,
 )]
 fn all_body_narrowing_constraints_for_expression<'db>(
@@ -2337,7 +2337,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                         self.evaluate_expression_predicate(alias_predicate.expression, is_positive);
                     if let Some(constraints) = &mut aliased_constraints {
                         let loop_carried = index
-                            .use_def_map(expression.scope(db).file_scope_id(db))
+                            .use_def_map(db, expression.scope(db).file_scope_id(db))
                             .bindings_at_use(name.scoped_use_id(db, expression.program_file(db)))
                             .any(|binding| {
                                 binding
@@ -2609,7 +2609,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
         if !places.symbol_by_name(name.id.as_str())?.is_local() {
             return None;
         }
-        let use_def = index.use_def_map(scope.file_scope_id(db));
+        let use_def = index.use_def_map(db, scope.file_scope_id(db));
         let alias_key = ExpressionNodeKey::from(original);
         if !use_def
             .bindings_at_use(name.scoped_use_id(db, file))
@@ -2699,7 +2699,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             return None;
         };
         let use_id = name.scoped_use_id(db, file);
-        let use_def = index.use_def_map(scope.file_scope_id(db));
+        let use_def = index.use_def_map(db, scope.file_scope_id(db));
         // A loop-carried result can come from a previous iteration even when the
         // assignment's source location is unchanged.
         let definition = use_def
@@ -4406,7 +4406,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         }
         let file = expression.program_file(db);
         let index = semantic_index(db, file);
-        let use_def = index.use_def_map(scope.file_scope_id(db));
+        let use_def = index.use_def_map(db, scope.file_scope_id(db));
         let places = place_table(db, scope);
         let mut bindings = use_def.bindings_at_use(name.scoped_use_id(db, file));
         let definition = bindings.next()?.binding.definition()?;
@@ -4460,7 +4460,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             if !names.insert(&sibling.id) {
                 return None;
             }
-            let original = index.try_definition(sibling)?;
+            let original = index.try_definition(db, sibling)?;
             let symbol = places.symbol_id(&sibling.id)?;
             if !places.symbol(symbol).is_local()
                 || use_def

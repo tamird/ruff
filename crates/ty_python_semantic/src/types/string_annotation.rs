@@ -466,14 +466,14 @@ fn external_annotation<'db>(
     let (definition, expression) = match module.get_by_index(owner) {
         ast::AnyRootNodeRef::Stmt(statement) => match statement {
             ast::Stmt::FunctionDef(function) => (
-                index.try_definition(function)?,
+                index.try_definition(db, function)?,
                 function.returns.as_deref()?,
             ),
             ast::Stmt::AnnAssign(assignment) => {
                 if !assignment.target.is_name_expr() {
                     return None;
                 }
-                let definition = index.try_definition(assignment)?;
+                let definition = index.try_definition(db, assignment)?;
                 if definition.scope(db) != global_scope(db, file) {
                     return None;
                 }
@@ -482,10 +482,10 @@ fn external_annotation<'db>(
             _ => return None,
         },
         ast::AnyRootNodeRef::Parameter(parameter) => {
-            let definition = index.try_definition(parameter)?;
+            let definition = index.try_definition(db, parameter)?;
             let function = definition.scope(db).node(db).as_function()?;
             (
-                index.try_definition(function.node(&module))?,
+                index.try_definition(db, function.node(&module))?,
                 parameter.annotation()?,
             )
         }

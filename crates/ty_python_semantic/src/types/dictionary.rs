@@ -889,7 +889,7 @@ impl<'db> DictionaryItems<'db> {
         let cache = ReachabilityEvaluationCache::new(
             scope,
             index
-                .use_def_map(scope.file_scope_id(db))
+                .use_def_map(db, scope.file_scope_id(db))
                 .reachability_constraints(),
         )
         .with_body_domain(domain.filter(|domain| domain.scope(db) == scope));
@@ -917,7 +917,7 @@ impl<'db> DictionaryItems<'db> {
         let cache = ReachabilityEvaluationCache::new(
             scope,
             index
-                .use_def_map(scope.file_scope_id(db))
+                .use_def_map(db, scope.file_scope_id(db))
                 .reachability_constraints(),
         )
         .with_body_domain(domain.filter(|domain| domain.scope(db) == scope));
@@ -1010,7 +1010,7 @@ impl<'db> DictionaryItems<'db> {
         let cache = ReachabilityEvaluationCache::new(
             scope,
             index
-                .use_def_map(scope.file_scope_id(db))
+                .use_def_map(db, scope.file_scope_id(db))
                 .reachability_constraints(),
         )
         .with_body_domain(domain.filter(|domain| domain.scope(db) == scope));

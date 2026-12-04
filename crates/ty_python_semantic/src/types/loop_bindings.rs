@@ -62,7 +62,7 @@ fn empty_length_guard(node: &ast::Expr) -> Option<(&ast::ExprCall, &ast::ExprNam
 /// allocation. False also covers provisional inference and unsupported control flow.
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _, _| false,
+    cycle_initial = |_, _, _, _, _| false,
     cycle_fn = |_, cycle: &salsa::Cycle, previous: &bool, result: bool, _, _| {
         if cycle.iteration() > crate::TAINTED_CYCLES {
             *previous && result

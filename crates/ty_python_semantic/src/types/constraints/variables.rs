@@ -282,6 +282,8 @@ impl<'db> MappedAtomicConstraint<'db> {
         match self {
             Self::Relation(relation) => relation.query(|builder, relation| {
                 relation
+                    .diagram()
+                    .expect("owned relation")
                     .node
                     .proves_value_from_root(db, &builder.storage.borrow(), value)
             }),
@@ -301,6 +303,64 @@ impl<'db> From<AtomicConstraint<'db>> for Constraint<'db> {
 }
 
 impl<'db> AtomicConstraint<'db> {
+    pub(super) fn apply_type_mapping_impl(
+        self,
+        db: &'db dyn Db,
+        builder: &ConstraintSetBuilder<'db>,
+        type_mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> (NodeId, Option<SourceOrderId>) {
+        self.mapped(db, type_mapping, tcx, visitor).load(
+            db,
+            visitor.env,
+            &mut builder.storage.borrow_mut(),
+        )
+    }
+
+    pub(super) fn mapped(
+        self,
+        db: &'db dyn Db,
+        type_mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> MappedAtomicConstraint<'db> {
+        match self {
+            AtomicConstraint::ConcreteLower(this) => {
+                this.apply_type_mapping_impl(db, type_mapping, tcx, visitor)
+            }
+            AtomicConstraint::ConcreteUpper(this) => {
+                this.apply_type_mapping_impl(db, type_mapping, tcx, visitor)
+            }
+            AtomicConstraint::ConcreteEquivalence(this) => {
+                this.apply_type_mapping_impl(db, type_mapping, tcx, visitor)
+            }
+            AtomicConstraint::TypeVarRange(this) => {
+                this.apply_type_mapping_impl(db, type_mapping, tcx, visitor)
+            }
+            AtomicConstraint::TypeVarEquivalence(this) => {
+                this.apply_type_mapping_impl(db, type_mapping, tcx, visitor)
+            }
+        }
+    }
+
+    pub(super) fn types(self) -> impl Iterator<Item = Type<'db>> {
+        let types = match self {
+            AtomicConstraint::ConcreteLower(this) => [Type::TypeVar(this.typevar), this.bound],
+            AtomicConstraint::ConcreteUpper(this) => [Type::TypeVar(this.typevar), this.bound],
+            AtomicConstraint::ConcreteEquivalence(this) => {
+                [Type::TypeVar(this.typevar), this.bound]
+            }
+            AtomicConstraint::TypeVarRange(this) => {
+                [Type::TypeVar(this.left), Type::TypeVar(this.right)]
+            }
+            AtomicConstraint::TypeVarEquivalence(this) => {
+                [Type::TypeVar(this.left), Type::TypeVar(this.right)]
+            }
+        };
+        types.into_iter()
+    }
+
     /// Returns the constraints that model the requirement that `bound` must be assignable to
     /// `typevar`. Union lower bounds are broken apart into separate constraints. Returns no
     /// constraints when the relationship always holds (e.g. when comparing a typevar with itself).
@@ -875,7 +935,7 @@ impl<'db> ConcreteLowerBound<'db> {
                 MappedAtomicConstraint::Lower(self.provenance, typevar, bound)
             }
             _ => MappedAtomicConstraint::Relation(
-                bound.when_constraint_set_assignable_to_owned(db, env, subject),
+                bound.when_constraint_set_assignable_to_owned(db, env, subject, TypeVarSet::None),
             ),
         }
     }
@@ -987,7 +1047,7 @@ impl<'db> ConcreteUpperBound<'db> {
                 MappedAtomicConstraint::Upper(self.provenance, typevar, bound)
             }
             _ => MappedAtomicConstraint::Relation(
-                subject.when_constraint_set_assignable_to_owned(db, env, bound),
+                subject.when_constraint_set_assignable_to_owned(db, env, bound, TypeVarSet::None),
             ),
         }
     }
@@ -1223,7 +1283,7 @@ impl<'db> TypeVarRangeBound<'db> {
                 MappedAtomicConstraint::Lower(self.provenance, right_typevar, left)
             }
             _ => MappedAtomicConstraint::Relation(
-                left.when_constraint_set_assignable_to_owned(db, env, right),
+                left.when_constraint_set_assignable_to_owned(db, env, right, TypeVarSet::None),
             ),
         }
     }
@@ -1489,7 +1549,9 @@ impl ExistentialBound {
     ) -> (NodeId, Option<SourceOrderId>) {
         let env = visitor.env;
         let body = ConstraintSet::from_node(builder, self.body, self.source_order)
-            .apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+            .apply_type_mapping_impl(db, type_mapping, tcx, visitor)
+            .diagram()
+            .expect("unlimited construction");
 
         let mut storage = builder.storage.borrow_mut();
         let locals = Support::from_typevars(self.locals.iter().filter_map(|typevar| {

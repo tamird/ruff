@@ -41,7 +41,30 @@ impl Support {
         node: NodeId,
         limits: &mut SolutionLimits<'_>,
     ) -> ControlFlow<ProjectionError, Self> {
-        fn collect<'db>(
+        pub(super) fn close_over_constraints(
+        &mut self,
+        storage: &ConstraintSetStorage<'_>,
+        constraints: impl Iterator<Item = ConstraintId> + Clone,
+    ) -> bool {
+        loop {
+            let mut any_added = false;
+            for constraint in constraints.clone() {
+                let constraint_support = storage.constraint_support(constraint);
+                if constraint_support.overlaps_with(self)
+                    && constraint_support.contains_more_than(self)
+                {
+                    any_added = true;
+                    *self |= constraint_support;
+                }
+            }
+
+            if !any_added {
+                return false;
+            }
+        }
+    }
+
+    fn collect<'db>(
             db: &'db dyn Db,
             env: &ProgramEnvironment<'db>,
             storage: &mut ConstraintSetStorage<'db>,

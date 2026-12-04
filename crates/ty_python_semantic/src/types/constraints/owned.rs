@@ -51,10 +51,10 @@ impl OwnedConstraintSetBuilder {
         let overlay = storage.compacted.as_deref();
         let mut builder = Self {
             used_nodes: RankBitBox::bits_with_capacity(
-                storage.nodes.len() + overlay.map_or(0, |inner| inner.node_indices.len()),
+                storage.nodes.local.len() + overlay.map_or(0, |inner| inner.node_indices.len()),
             ),
             used_constraints: RankBitBox::bits_with_capacity(
-                storage.constraints.len()
+                storage.constraints.local.len()
                     + overlay.map_or(0, |inner| inner.constraint_indices.len()),
             ),
             used_supports: RankBitBox::bits_with_capacity(

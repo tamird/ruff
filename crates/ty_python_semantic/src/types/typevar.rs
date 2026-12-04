@@ -1121,6 +1121,10 @@ pub struct BoundTypeVarInstance<'db> {
 impl get_size2::GetSize for BoundTypeVarInstance<'_> {}
 
 impl<'db> BoundTypeVarInstance<'db> {
+    pub(super) fn freshness(self, db: &'db dyn Db) -> TypeVarNonce {
+        self.identity(db).freshness
+    }
+
     fn canonical_domain_key(
         db: &'db dyn Db,
         typevar: TypeVarInstance<'db>,

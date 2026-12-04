@@ -454,28 +454,35 @@ pub(crate) struct OrderedConstraintSetKey {
 impl<'db, 'c> ConstraintSet<'db, 'c> {
     /// Borrows the same arena with a shorter lifetime.
     pub(crate) fn reborrow(&self) -> ConstraintSet<'db, '_> {
-        ConstraintSet::from_node(self.builder, self.node, self.source_order)
+        match *self {
+            Self::Valid(diagram) => {
+                ConstraintSet::from_node(diagram.builder, diagram.node, diagram.source_order)
+            }
+            Self::BudgetExceeded => ConstraintSet::BudgetExceeded,
+        }
     }
 
-    pub(crate) fn ordered_key(self) -> OrderedConstraintSetKey {
-        OrderedConstraintSetKey {
-            builder: std::ptr::from_ref(self.builder).cast(),
-            node: self.node,
-            source_order: self.source_order,
+    pub(crate) fn ordered_key(self) -> Option<OrderedConstraintSetKey> {
+        let diagram = self.diagram().ok()?;
+        Some(OrderedConstraintSetKey {
+            builder: std::ptr::from_ref(diagram.builder).cast(),
+            node: diagram.node,
+            source_order: diagram.source_order,
             normalized_order: None,
-        }
+        })
     }
 
     pub(crate) fn matches_ordered_key(self, key: &mut OrderedConstraintSetKey) -> bool {
-        if key.builder != std::ptr::from_ref(self.builder).cast() || key.node != self.node {
+        let Ok(diagram) = self.diagram() else { return false; };
+        if key.builder != std::ptr::from_ref(diagram.builder).cast() || key.node != diagram.node {
             return false;
         }
-        if key.source_order == self.source_order {
+        if key.source_order == diagram.source_order {
             return true;
         }
         // Different sidecar trees can record the same first-occurrence order. Only
         // normalize when the arena, node and raw sidecar identity do not settle equality.
-        let storage = self.builder.storage.borrow();
+        let storage = diagram.builder.storage.borrow();
         let normalized = key.normalized_order.get_or_insert_with(|| {
             storage
                 .calculate_immediate_source_order(key.source_order)
@@ -483,7 +490,7 @@ impl<'db, 'c> ConstraintSet<'db, 'c> {
                 .collect()
         });
         storage
-            .calculate_immediate_source_order(self.source_order)
+            .calculate_immediate_source_order(diagram.source_order)
             .iter()
             .eq(normalized.iter())
     }
@@ -655,8 +662,9 @@ impl<'db, 'c> ConstraintSet<'db, 'c> {
         db: &'db dyn Db,
         mut filter: impl FnMut(BoundTypeVarInstance<'db>) -> bool,
     ) -> TypeVarSet<'db> {
-        let storage = self.builder.storage.borrow();
-        let Some(support) = storage.node_support(self.node) else {
+        let Ok(diagram) = self.diagram() else { return TypeVarSet::None; };
+        let storage = diagram.builder.storage.borrow();
+        let Some(support) = storage.node_support(diagram.node) else {
             return TypeVarSet::None;
         };
         TypeVarSet::from_typevars(
@@ -1781,6 +1789,7 @@ impl<'db> ConstraintSetBuilder<'db> {
 /// Limits uncached AND/OR pairs and node visits when projecting out local type variables.
 /// Separately cached solver relations are constructed independently. Importing them uses
 /// the caller's allowance.
+#[derive(Debug)]
 pub(crate) enum ConstructionBudget {
     Unlimited,
     Limited(Cell<usize>),
@@ -2318,6 +2327,17 @@ impl<'db> ConstraintSetStorage<'db> {
 
     fn constraint_support(&self, constraint: ConstraintId) -> &Support {
         self.support_data(self.constraint_support_id(constraint))
+    }
+
+    fn constraint_mentions_typevars(
+        &self,
+        db: &'db dyn Db,
+        constraint: ConstraintId,
+        typevars: TypeVarSet<'db>,
+    ) -> bool {
+        self.constraint_support(constraint)
+            .iter()
+            .any(|typevar| self.typevar_data(typevar).is_inferable(db, typevars))
     }
 
     fn node_support_id(&self, node: NodeId) -> Option<SupportId> {
@@ -3504,6 +3524,22 @@ impl NodeId {
         polarity: Polarity,
         mut limits: SolutionLimits<'_>,
     ) -> Result<bool, ProjectionError> {
+        self.is_unsatisfiable_with_limits(
+            db, env, storage, inferable, source_order, polarity, &mut limits,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn is_unsatisfiable_with_limits<'db>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &mut ConstraintSetStorage<'db>,
+        inferable: TypeVarSet<'db>,
+        source_order: Option<SourceOrderId>,
+        polarity: Polarity,
+        limits: &mut SolutionLimits<'_>,
+    ) -> Result<bool, ProjectionError> {
         /// Checks whether this BDD is a single conjunction, where either (a) every constraint is
         /// positive lower-bound-only, or (b) every constraint is a positive upper-bound-only. If
         /// so, `object` or `Never` respectively is a valid solution regardless of the contents of
@@ -3567,7 +3603,7 @@ impl NodeId {
                 storage.satisfiability_cycles += 1;
                 return Ok(false);
             }
-            if simple_conjunction_is_satisfiable(storage, self, &mut limits)? {
+            if simple_conjunction_is_satisfiable(storage, self, limits)? {
                 storage.never_satisfied_cache.insert(key, Some(false));
                 return Ok(false);
             }
@@ -3577,10 +3613,11 @@ impl NodeId {
         let cycles = storage.satisfiability_cycles;
         let orders = storage.calculate_source_orders(source_order);
         let (mut walker, mut path) =
-            SolutionWalker::for_node(db, env, storage, orders, inferable, limits, (self, source_order));
+            SolutionWalker::for_node(db, env, storage, orders, inferable, *limits, (self, source_order));
         let result = walker
             .is_never_satisfied(db, env, storage, &mut path, polarity)
             .continue_ok();
+        *limits = walker.limits();
         if polarity == Polarity::Positive {
             if let Ok(result) = result
                 && storage.satisfiability_cycles == cycles
@@ -4879,10 +4916,10 @@ impl<'db> CandidateResidual<'db> {
             ConstraintSet::from_node(diagram.builder, domain, source_order)
         });
         let replay = Self::specialize(db, env, set, &bindings);
-        let storage = set.builder.storage.borrow();
+        let storage = diagram.builder.storage.borrow();
         // ParamSpec scopes include the base parameter even when the body only uses its
         // args and kwargs. An absent local needs no chosen witness.
-        if let Some(support) = storage.node_support(replay.node)
+        if let Some(support) = storage.node_support(replay.diagram()?.node)
             && locals.iter(db).any(|local| {
                 !bindings
                     .iter()
@@ -5183,13 +5220,13 @@ impl<'db> CandidateResidual<'db> {
 
 /// Nested satisfiability checks can have independent traversal limits but must share
 /// the construction budget of the comparison that initiated them.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct SolutionLimits<'a> {
     traversal: Option<BoundedSolutionLimits>,
     construction: &'a ConstructionBudget,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct BoundedSolutionLimits {
     remaining_paths: usize,
     remaining_visits: usize,
@@ -5848,17 +5885,20 @@ impl<'db> CandidateSolutions<'db> {
                 continue;
             }
             let constraints = ConstraintSetBuilder::new();
-            let relation =
-                ty.when_assignable_to(db, env, bound, &constraints, inferable.merge(db, captured));
-            let relation = relation.reduce_inferable(db, env, &constraints, captured);
-            let always_satisfied = relation.node.is_always_satisfied_with_limits(
+            let build = constraints.with_budget(limits.construction);
+            let scope = inferable.merge(db, captured);
+            let relation = ty.when_assignable_to(db, env, bound, build, scope);
+            let relation = relation.reduce_inferable(db, env, build, captured, scope);
+            let relation = continue_if_ok(relation.diagram())?;
+            let always_satisfied = continue_if_ok(relation.node.is_unsatisfiable_with_limits(
                 db,
                 env,
                 &mut constraints.storage.borrow_mut(),
                 inferable,
                 relation.source_order,
-                &mut *limits,
-            )?;
+                Polarity::Negative,
+                limits,
+            ))?;
             if !always_satisfied
                 && !violations.iter().any(|violation| {
                     violation.bound_typevar == bound_typevar
@@ -6399,8 +6439,17 @@ impl InteriorNode {
                             if (self.should_remove)(storage, assignment.constraint().into_inner()) {
                                 continue;
                             }
-                            let (assignment, assignment_source_order) =
-                                Node::new_satisfied_constraint(storage, assignment.into_inner());
+                            let (assignment, assignment_source_order) = match *assignment {
+                                Assignment::Positive(id) => {
+                                    Node::new_constraint(storage, id.into_inner())
+                                }
+                                Assignment::Negative(id) => {
+                                    let (condition, order) =
+                                        Node::new_constraint(storage, id.into_inner());
+                                    (continue_if_ok(condition.negate(storage, self.construction))?, order)
+                                }
+                                Assignment::Unconstrained(_) => continue,
+                            };
                             result =
                                 continue_if_ok(result.and(storage, assignment, self.construction))?;
                             result_source_order = storage
@@ -6477,7 +6526,7 @@ impl InteriorNode {
             construction,
         };
         let (node, derived_source_order) =
-            path.visit(db, env, storage, inferable, self.node(), &mut visitor)?;
+            path.visit(db, env, storage, inferable, self.node(), &mut visitor, construction)?;
         let derived_source_order =
             path.projection_source_order(storage, source_order, derived_source_order);
         // Comparing lower and upper callable bounds can capture a generic signature in

@@ -147,7 +147,7 @@ impl<'db> SemanticModel<'db> {
                         return None;
                     }
                     index
-                        .use_def_map(scope.file_scope_id(self.db))
+                        .use_def_map(self.db, scope.file_scope_id(self.db))
                         .reachable_bindings(id)
                 }
                 PlaceLoadSourceKind::Implicit(implicit) => match implicit {
@@ -160,7 +160,7 @@ impl<'db> SemanticModel<'db> {
                         }
                         let symbol = index.place_table(FileScopeId::global()).symbol_id(&name)?;
                         index
-                            .use_def_map(FileScopeId::global())
+                            .use_def_map(self.db, FileScopeId::global())
                             .reachable_symbol_bindings(symbol)
                     }
                     ImplicitPlaceLoad::ClassBodySymbol(_) => continue,
@@ -276,7 +276,7 @@ impl<'db> SemanticModel<'db> {
             Err(crate::types::dictionary::DictionaryFallback::Unavailable) => {
                 let cache = ReachabilityEvaluationCache::new(
                     scope,
-                    index.use_def_map(file_scope).reachability_constraints(),
+                    index.use_def_map(self.db, file_scope).reachability_constraints(),
                 );
                 let Some(ty) = expression.inferred_type(self) else {
                     return Err(crate::types::dictionary::DictionaryFallback::Unavailable);
@@ -363,19 +363,19 @@ impl<'db> SemanticModel<'db> {
                 if function.returns.is_some() {
                     return None;
                 }
-                index.try_definition(function)?
+                index.try_definition(self.db, function)?
             }
             ast::AnyRootNodeRef::Parameter(parameter) => {
                 if parameter.annotation.is_some() {
                     return None;
                 }
-                let definition = index.try_definition(parameter)?;
+                let definition = index.try_definition(self.db, parameter)?;
                 let function = definition.scope(self.db).node(self.db).as_function()?;
-                index.try_definition(function.node(&module))?
+                index.try_definition(self.db, function.node(&module))?
             }
             ast::AnyRootNodeRef::Expr(owner) => {
                 let name = owner.as_name_expr()?;
-                let definition = index.try_definition(name)?;
+                let definition = index.try_definition(self.db, name)?;
                 let DefinitionKind::Assignment(assignment) = definition.kind(self.db) else {
                     return None;
                 };
