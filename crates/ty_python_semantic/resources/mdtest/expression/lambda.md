@@ -88,6 +88,23 @@ Using a keyword-variadic parameter:
 lambda **kwargs: reveal_type(kwargs)  # revealed: dict[str, Unknown]
 ```
 
+## Parameter type shared by overloads
+
+```py
+from collections.abc import Callable
+from typing import overload
+
+@overload
+def apply(f: Callable[[int], int], x: int) -> int: ...
+@overload
+def apply(f: Callable[[int], int], x: str) -> str: ...
+def apply(f: Callable[[int], int], x: int | str) -> int | str:
+    return x
+
+def _(x: int | str):
+    apply(lambda value: value.missing, x)  # error: [missing-attribute]
+```
+
 ## Nested `lambda` expressions
 
 Here, a `lambda` expression is used as the default value for a parameter in another `lambda`

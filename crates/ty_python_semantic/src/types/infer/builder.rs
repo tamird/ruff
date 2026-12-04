@@ -7028,13 +7028,23 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     // https://github.com/astral-sh/ruff/pull/27942
                     let mut inferred_by_cache_key = FxHashMap::default();
 
-                    // If there are multiple applicable type contexts and we are not in
-                    // speculative mode, infer the argument without type context as the
-                    // default inference.
                     if mode.requires_default_inference() {
+                        // When every overload expects the same type, use it for the pass that
+                        // reports diagnostics. The speculative passes below discard diagnostics.
+                        let shared_context = argument_tcx
+                            .iter()
+                            .map(|context| {
+                                context.map_or_default(ArgumentTypeContext::type_context)
+                            })
+                            .all_equal_value()
+                            .ok();
                         let inferred_ty = infer_argument_ty(
                             self,
-                            (argument_index, ast_argument, TypeContext::default()),
+                            (
+                                argument_index,
+                                ast_argument,
+                                shared_context.unwrap_or_default(),
+                            ),
                         );
 
                         argument_types.insert_type(
@@ -7042,6 +7052,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             TypeContext::default(),
                             inferred_ty,
                         );
+
+                        if shared_context.is_some() {
+                            for context in argument_tcx {
+                                insert_argument_ty(
+                                    argument_index,
+                                    inferred_ty,
+                                    context,
+                                    argument_types,
+                                );
+                            }
+                            continue;
+                        }
 
                         inferred_by_cache_key.insert(None, inferred_ty);
                     }
