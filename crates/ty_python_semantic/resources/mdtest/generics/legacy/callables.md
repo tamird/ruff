@@ -1483,8 +1483,8 @@ class Matrix:
 
     def check(self):
         reveal_type(abs(self))  # revealed: Self@check
-        reveal_type(self + self)  # revealed: Unknown
-        reveal_type(abs(self) + self)  # revealed: Unknown
+        reveal_type(self + self)  # revealed: Matrix
+        reveal_type(abs(self) + self)  # revealed: Matrix
         abs(self) + 1  # error: [unsupported-operator]
 ```
 
