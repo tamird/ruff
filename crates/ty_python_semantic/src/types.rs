@@ -1368,9 +1368,7 @@ fn map_member_lookup_type<'db>(
     }
 }
 
-/// Look up an alternative with a compatible signature receiver while retaining the bound value.
-/// A type-variable receiver is refined for descriptor lookup, then rebound to its original value
-/// identity only when the descriptor returned a method on that same refined receiver.
+/// Look up a union member using the receiver narrowed to that alternative.
 fn lookup_member_on_union_element<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -1379,14 +1377,8 @@ fn lookup_member_on_union_element<'db>(
     policy: MemberLookupPolicy,
     receiver: Option<Type<'db>>,
 ) -> MemberLookupResult<'db> {
-    let refined = receiver.map(|ty| IntersectionType::from_two_elements(db, env, ty, element));
-    let result = element.member_lookup_with_policy_and_receiver(db, env, name, policy, refined);
-    match (receiver, refined) {
-        (Some(receiver @ Type::TypeVar(_)), Some(refined)) => {
-            rebind_member_receiver(db, result, receiver, refined)
-        }
-        _ => result,
-    }
+    let receiver = receiver.map(|ty| IntersectionType::from_two_elements(db, env, ty, element));
+    element.member_lookup_with_policy_and_receiver(db, env, name, policy, receiver)
 }
 
 fn rebind_member_receiver<'db>(
@@ -6887,9 +6879,6 @@ impl<'db> Type<'db> {
                     let mut error = None;
                     let mut properties = None;
                     let member = union.map_with_boundness_and_qualifiers(db, env, |elem| {
-                        // Match each alternative with a compatible signature receiver. The
-                        // bound value remains the original type variable, so Self returns
-                        // preserve that receiver's identity.
                         let result = lookup_member_on_union_element(
                             db, env, *elem, name_str, policy, receiver,
                         );
