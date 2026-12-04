@@ -2804,7 +2804,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 let type_of_type = self
                     .expect_single_argument(subscript, special_form)
                     .map_or_else(Type::unknown, |argument| {
-                        self.infer_expression(argument, TypeContext::default())
+                        self.infer_maybe_standalone_expression(argument, TypeContext::default())
                     });
                 if arguments_slice.is_tuple_expr() {
                     self.store_expression_type(arguments_slice, type_of_type);

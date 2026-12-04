@@ -2095,11 +2095,9 @@ def bounded[T_bound: object](t: T_bound) -> T_bound:
     return t
 
 static_assert(is_assignable_to(TypeOf[bounded], Callable[[str], str]))
-# error: [static-assert-error]
 static_assert(not is_assignable_to(TypeOf[bounded], Callable[[str], int]))
 
 static_assert(is_assignable_to(RegularCallableTypeOf[bounded], Callable[[str], str]))
-# error: [static-assert-error]
 static_assert(not is_assignable_to(RegularCallableTypeOf[bounded], Callable[[str], int]))
 
 def constrained[T_constrained: (str, bytes)](t: T_constrained) -> T_constrained:
@@ -2107,12 +2105,10 @@ def constrained[T_constrained: (str, bytes)](t: T_constrained) -> T_constrained:
 
 static_assert(is_assignable_to(TypeOf[constrained], Callable[[str], str]))
 static_assert(is_assignable_to(TypeOf[constrained], Callable[[bytes], bytes]))
-# error: [static-assert-error]
 static_assert(not is_assignable_to(TypeOf[constrained], Callable[[str], int]))
 
 static_assert(is_assignable_to(RegularCallableTypeOf[constrained], Callable[[str], str]))
 static_assert(is_assignable_to(RegularCallableTypeOf[constrained], Callable[[bytes], bytes]))
-# error: [static-assert-error]
 static_assert(not is_assignable_to(RegularCallableTypeOf[constrained], Callable[[str], int]))
 
 # This exercises the case where a method's inferable set includes an outer class typevar in
