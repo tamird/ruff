@@ -392,8 +392,8 @@ def _(d: Any, guarded: object, narrowed: object, other: object, mode: bool):
 ## Expanded predicate arguments
 
 A starred argument can supply the predicate's first parameter in one expansion and leave it to the
-next argument in another. Currently, one order of the tuple union narrows the next argument even
-though the predicate may have tested a value from the starred argument.
+next argument in another. The predicate only narrows a source argument when every expansion tests
+that argument.
 
 ```py
 from typing import Any, Literal, overload
@@ -408,7 +408,7 @@ def tagged(value: object, *rest: object, tag: int) -> bool:
 
 def changing(prefix: tuple[dict[str, int]] | tuple[()], value: Any, tag: Literal[0, 1]):
     if tagged(*prefix, value, tag=tag):
-        reveal_type(value)  # revealed: Any & dict[Any, Any]
+        reveal_type(value)  # revealed: Any
 
 def reversed_prefix(prefix: tuple[()] | tuple[dict[str, int]], value: Any, tag: Literal[0, 1]):
     if tagged(*prefix, value, tag=tag):
