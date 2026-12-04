@@ -1918,8 +1918,14 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             return ControlFlow::Continue(Some(true));
         }
 
-        // Neither side contains a variable still being inferred. Retain constraints on
-        // caller-fixed variables instead of using eager compatibility for this proof.
+        // Ordinary assignability treats the caller's variables as fixed. A successful proof
+        // already holds without adding assumptions about those variables.
+        if lower.is_assignable_to(db, env, bound) {
+            return ControlFlow::Continue(Some(true));
+        }
+
+        // Otherwise retain the symbolic relation to test for a counterexample under the
+        // caller's declared bounds.
         let relation =
             lower.when_constraint_set_assignable_to_owned(db, env, bound, TypeVarSet::All);
         let (node, source_order) =
