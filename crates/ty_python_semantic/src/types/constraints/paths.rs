@@ -2075,13 +2075,14 @@ mod tests {
                         .unwrap()
                 };
                 let orders = storage.calculate_source_orders(set.source_order);
+                let cache = crate::types::constraints::SolutionCache::default();
                 let (mut walker, _) = SolutionWalker::for_node(
                     db,
                     &env,
                     &mut storage,
                     orders,
                     inferable,
-                    SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
+                    SolutionContext::unbounded(&ConstructionBudget::Unlimited, &cache),
                     (set.node, set.source_order),
                 );
                 let ControlFlow::Continue(()) = walker.visit_node(
@@ -2243,13 +2244,14 @@ mod tests {
                     .unwrap();
                 let support = Support::from_typevar_set(db, &mut storage, inferable);
                 let orders = storage.calculate_source_orders(implicit.source_order);
+                let cache = crate::types::constraints::SolutionCache::default();
                 let (mut walker, _) = SolutionWalker::for_node(
                     db,
                     &env,
                     &mut storage,
                     orders,
                     inferable,
-                    SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
+                    SolutionContext::unbounded(&ConstructionBudget::Unlimited, &cache),
                     (implicit.node, implicit.source_order),
                 );
                 let ControlFlow::Continue(()) = walker.visit_node(

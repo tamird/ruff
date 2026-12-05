@@ -9743,7 +9743,8 @@ mod tests {
                 &mut SolutionContext::unbounded(
                     &ConstructionBudget::Unlimited,
                     &SolutionCache::default(),
-                ),
+                )
+                .limits,
             )
             .continue_ok()
             .unwrap();

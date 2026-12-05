@@ -14559,7 +14559,6 @@ mod tests {
                 &db,
                 &env,
                 binding.inference,
-                &ConstraintSetBuilder::new(),
                 TypeContext::default(),
                 CheckTypesMode::Provisional,
             );
