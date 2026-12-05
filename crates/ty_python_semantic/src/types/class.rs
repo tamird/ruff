@@ -1,4 +1,5 @@
 use crate::ProgramEnvironment;
+use std::borrow::Cow;
 use std::fmt::Write;
 
 pub(crate) use self::dynamic_literal::{
@@ -1118,6 +1119,28 @@ impl<'db> ClassLiteral<'db> {
     ) -> Option<super::protocol_class::ProtocolClass<'db>> {
         self.as_static()
             .and_then(|class| class.into_protocol_class(db))
+    }
+
+    /// Specialize a generic class with one type per parameter, in declaration order.
+    ///
+    /// Returns `None` for a non-generic class or an argument count mismatch.
+    /// Callers must supply types that satisfy the class's parameter bounds and constraints.
+    pub fn specialize<'t, T>(self, db: &'db dyn Db, arguments: T) -> Option<GenericAlias<'db>>
+    where
+        T: Into<Cow<'t, [Type<'db>]>>,
+        'db: 't,
+    {
+        let class = self.as_static()?;
+        let context = class.generic_context(db)?;
+        let arguments = arguments.into();
+        if context.len(db) != arguments.len() {
+            return None;
+        }
+        Some(GenericAlias::new(
+            db,
+            class,
+            context.specialize(db, arguments),
+        ))
     }
 
     /// Apply a specialization to this class.
