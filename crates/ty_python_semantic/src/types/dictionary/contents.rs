@@ -1197,15 +1197,18 @@ fn frozen_exported_field_contents<'db>(
         checked_keyword_field_factory(db, scope, call, &inference)?;
         let env = ProgramEnvironment::from_scope(scope);
         let target = assignment.target(&module).node_index().load();
-        if fresh_dictionary_syntax(&keyword.value)
-            && call.arguments.args.is_empty()
-            && call.arguments.keywords.iter().all(|keyword| keyword.arg.is_some())
-            // With no other reference to the holder, neither the fresh dictionary nor
-            // its containing record can be accessed between construction and freezing.
-            && !any_over_body(module.suite(), |expr| {
+        // An unused record has no aliases before freezing. For a named dictionary,
+        // we still need its own contents history through the end of the module.
+        let holder_unreferenced = || {
+            !any_over_body(module.suite(), |expr| {
                 matches!(expr, ast::Expr::Name(reference)
                     if reference.id == name && reference.node_index().load() != target)
             })
+        };
+        if fresh_dictionary_syntax(&keyword.value)
+            && call.arguments.args.is_empty()
+            && call.arguments.keywords.iter().all(|keyword| keyword.arg.is_some())
+            && holder_unreferenced()
         {
             return Some(ContentsValue::from_fresh_expression(
                 db, &env, scope, &keyword.value, &inference,
@@ -1235,6 +1238,11 @@ fn frozen_exported_field_contents<'db>(
             ));
         }
         let source = retained_keyword_source(table, call, keyword)?;
+        let reachability =
+            ReachabilityEvaluationCache::new(scope, use_def.reachability_constraints());
+        if holder_unreferenced() {
+            return retained_source_contents(db, scope, call, source, &inference, &reachability, None);
+        }
         let field_value = table.attribute_place(holder.into(), field.as_str())?;
         let target_use = index.try_expression_use_id(assignment.target(&module).into())?;
         if !retains_initial_field_binding(
@@ -1269,8 +1277,6 @@ fn frozen_exported_field_contents<'db>(
             KeyPreservation::Pending => return Some(ContentsValue::Pending),
             KeyPreservation::Changed => return None,
         }
-        let reachability =
-            ReachabilityEvaluationCache::new(scope, use_def.reachability_constraints());
         retained_source_contents(db, scope, call, source, &inference, &reachability, None)
     })();
     observed.unwrap_or(ContentsValue::Unavailable)
