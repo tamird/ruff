@@ -282,7 +282,7 @@ pub(super) fn enum_attribute_override<'db>(
             continue;
         };
         if let ClassLiteral::Static(class) = base.class_literal(db) {
-            if !class.has_own_class_binding(db, name) && !class.file(db).is_stub(db) {
+            if !class.has_own_class_binding(db, name) && !class.program_file(db).is_stub(db) {
                 continue;
             }
             if enum_ignored_names(db, class.body_scope(db)).contains(name)

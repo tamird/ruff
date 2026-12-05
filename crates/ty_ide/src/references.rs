@@ -512,7 +512,7 @@ fn fixture_reference_resolution_for_definition<'db>(
         ) || (matches!(
             kind,
             DefinitionKind::Assignment(_) | DefinitionKind::AnnotatedAssignment(_)
-        ) && definition.file(db).is_stub(db)) =>
+        ) && definition.program_file(db).is_stub(db)) =>
         {
             // These definitions refer to Python bindings. Only `Binding` name sources use
             // that Python name as the fixture name; `Explicit` sources instead use the decorator:
@@ -576,7 +576,7 @@ fn collect_fixture_reference_roots<'db>(
     if !found_source_root {
         // Keep references resolved through a stub separate from the explicit-name declaration in
         // its runtime implementation, matching reference behavior for ordinary Python symbols.
-        let root = if exposure.local_binding().file(db).is_stub(db) {
+        let root = if exposure.local_binding().program_file(db).is_stub(db) {
             FixtureNameSource::Binding(exposure.local_binding())
         } else {
             exposure.name_source(db)
@@ -1024,7 +1024,7 @@ impl<'a> LocalReferencesFinder<'a> {
             return false;
         };
 
-        let file = local_definition.file(db);
+        let file = local_definition.program_file(db);
         let module = ruff_db::parsed::parsed_module(db, local_definition.python_file(db)).load(db);
         let kind = local_definition.kind(db);
         let category = kind.category(file.is_stub(db), &module);

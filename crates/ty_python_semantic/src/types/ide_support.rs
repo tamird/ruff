@@ -711,7 +711,7 @@ fn member_implementation_definition<'db>(
     }
 
     // Stub overload declarations can still map to a real source implementation later.
-    if definition.file(db).is_stub(db) {
+    if definition.program_file(db).is_stub(db) {
         return Some(ResolvedDefinition::Definition(definition));
     }
 

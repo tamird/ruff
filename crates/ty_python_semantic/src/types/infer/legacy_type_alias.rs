@@ -339,7 +339,7 @@ fn referenced_name_definition<'db>(
         (scope, PlaceLoadMode::StringAnnotation)
     } else {
         let expression = ast::ExprRef::Name(name);
-        let mode = if file.file(db).is_stub(db) {
+        let mode = if file.is_stub(db) {
             PlaceLoadMode::Deferred
         } else {
             PlaceLoadMode::AtExpression(expression)

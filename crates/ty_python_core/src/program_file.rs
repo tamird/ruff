@@ -76,6 +76,12 @@ impl<'db> ProgramFile<'db> {
         self.python_file(db).file(db)
     }
 
+    /// Returns whether declarations in this file use stub semantics.
+    pub fn is_stub(self, db: &'db dyn Db) -> bool {
+        db.stub_file_override(self)
+            .unwrap_or_else(|| self.file(db).is_stub(db))
+    }
+
     /// Returns the module-resolution environment for this program file.
     pub fn resolver_environment(self, db: &'db dyn Db) -> ResolverEnvironment<'db> {
         self.program(db).resolver_environment(db)

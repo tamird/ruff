@@ -14,9 +14,7 @@ use ruff_db::source::{SourceText, source_text};
 use ruff_index::IndexVec;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_keyword, walk_pattern, walk_stmt};
-use ruff_python_ast::{
-    self as ast, AtomicNodeIndex, HasNodeIndex, NodeIndex, PySourceType, PythonVersion,
-};
+use ruff_python_ast::{self as ast, AtomicNodeIndex, HasNodeIndex, NodeIndex, PythonVersion};
 use ruff_python_parser::semantic_errors::{
     LazyImportContext, SemanticSyntaxChecker, SemanticSyntaxContext, SemanticSyntaxError,
     SemanticSyntaxErrorKind, YieldOutsideFunctionKind,
@@ -248,7 +246,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     // Builder state
     db: &'db dyn Db,
     file: ProgramFile<'db>,
-    source_type: PySourceType,
+    file_kind: FileKind,
     module: &'ast ParsedModuleRef,
     scope_stack: Vec<ScopeInfo<'ast>>,
     /// The assignments we're currently visiting, with
@@ -328,6 +326,11 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     alias_predicates: FxHashMap<ExpressionNodeKey, NarrowingAliasPredicate<'db>>,
 }
 
+enum FileKind {
+    Source,
+    Stub,
+}
+
 impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     pub(super) fn new(
         db: &'db dyn Db,
@@ -338,7 +341,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         let mut builder = Self {
             db,
             file,
-            source_type: source_file.source_type(db),
+            file_kind: if file.is_stub(db) {
+                FileKind::Stub
+            } else {
+                FileKind::Source
+            },
             module: module_ref,
             scope_stack: Vec::new(),
             current_assignments: Vec::new(),
@@ -1636,7 +1643,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         previous_definitions: Option<PreviousDefinitions>,
     ) {
         let kind = definition.kind(self.db);
-        let category = kind.category(self.source_type.is_stub(), self.module);
+        let category = kind.category(matches!(self.file_kind, FileKind::Stub), self.module);
         match category {
             DefinitionCategory::Declaration => {
                 self.mark_place_declared(place);
@@ -2260,7 +2267,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
         let literal = resolve_to_literal(predicate_node).or_else(|| {
             // Only the bundled stubs can assume that `sys` refers to the standard library.
-            if !self.source_type.is_stub()
+            if matches!(self.file_kind, FileKind::Source)
                 || !self.file.file(self.db).path(self.db).is_vendored_path()
             {
                 return None;
@@ -3237,7 +3244,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
     fn declare_parameters(&mut self, parameters: &'ast ast::Parameters, parameter_only: bool) {
         let nodes = parameter_nodes(parameters);
-        if parameter_only && self.source_type.is_stub() && !self.in_type_checking_block {
+        if parameter_only
+            && matches!(self.file_kind, FileKind::Stub)
+            && !self.in_type_checking_block
+        {
             // These bodies have no control flow. Inside a TYPE_CHECKING block we still
             // need the map to retain the ranges of statements guarded by the block.
             self.current_use_def_map_mut().stub_parameters = Some(StubParameters::Deferred);
@@ -5518,7 +5528,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     // return `Never`, so this does not have a meaningful semantic impact, except in
                     // the rare case where a collection is explicitly marked as having elements
                     // of type `Never`.
-                    if !self.source_type.is_stub()
+                    if matches!(self.file_kind, FileKind::Source)
                         && func
                             .as_attribute_expr()
                             .and_then(|attribute| {

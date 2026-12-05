@@ -7,6 +7,14 @@ use crate::program::{Program, ProgramSettings};
 /// Database giving access to semantic information about a Python program.
 #[salsa::db]
 pub trait Db: ModuleResolverDb {
+    /// Overrides stub classification for an embedded program file.
+    ///
+    /// Return `None` to use the filename-based default. Overrides that can
+    /// change during a session must read tracked inputs.
+    fn stub_file_override(&self, _file: crate::ProgramFile<'_>) -> Option<bool> {
+        None
+    }
+
     /// Whether indexing and type inference should collect diagnostics for this file.
     /// An editor can collect diagnostics for closed files and report them when opened.
     fn should_check_file(&self, file: File) -> bool;
