@@ -9512,16 +9512,19 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
             expected_ty = expected_ty.apply_specialization(db, specialization);
         }
 
-        // Diagnostic recovery can substitute Unknown and hide an incompatible callback.
-        // This can also happen in a constructor such as map that infers its leading callback's
-        // signature from the remaining arguments.
+        // Recovery can replace callback type variables with Unknown and hide an incompatible
+        // argument. Keep checking the recovered signature for ParamSpec and TypeVarTuple:
+        // legacy inference can fail even when a class is assignable to `Callable[P, R]`.
         let unsatisfied_callback_constraints = (self.arguments.len() == 1
             || (self.constructor_kind.is_some() && adjusted_argument_index == Some(0)))
             && self.inference.is_some_and(|inference| {
-                matches!(
-                    inference.solutions(db),
-                    TypeVarInferenceSolutions::Unavailable(TypeVarInferenceFallback::Unsatisfiable)
-                )
+                !uses_legacy_inference(db, inference.generic_context(db))
+                    && matches!(
+                        inference.solutions(db),
+                        TypeVarInferenceSolutions::Unavailable(
+                            TypeVarInferenceFallback::Unsatisfiable
+                        )
+                    )
             })
             && matches!(declared_type.resolve_type_alias(db), Type::Callable(_));
 
