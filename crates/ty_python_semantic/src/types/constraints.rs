@@ -2587,6 +2587,16 @@ impl<'db> ConstraintSetStorage<'db> {
         clauses: &[OwnedConstraintSet<'db>],
     ) {
         let diagrams = clauses.iter().filter_map(|clause| clause.inner.as_deref());
+        // Scoped clauses must go through the loader before their binders enter the
+        // destination. Preseeding a binder would make it look like a capture.
+        if diagrams.clone().any(|inner| {
+            inner
+                .constraints
+                .iter()
+                .any(|constraint| matches!(constraint, Constraint::Existential(_)))
+        }) {
+            return;
+        }
         for inner in diagrams.clone() {
             self.load_typevars(db, inner);
         }
