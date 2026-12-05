@@ -6000,7 +6000,13 @@ impl<'db> Type<'db> {
         let fallback_error = fallback.err().map(|error| error.kind(db));
         let fallback_member = fallback.unwrap_or_else(|error| error.fallback_member(db));
         let fallback_properties = fallback_member.deprecated_properties(db);
-        let fallback_member = fallback_member.member(db);
+        let mut fallback_member = fallback_member.member(db);
+        let guaranteed_storage = fallback_member
+            .qualifiers
+            .contains(TypeQualifiers::GUARANTEED_INSTANCE_STORAGE);
+        fallback_member
+            .qualifiers
+            .remove(TypeQualifiers::GUARANTEED_INSTANCE_STORAGE);
 
         // We do explicitly allow instance attributes to shadow methods defined on the class.
         // If we see a definitely-bound meta-attribute (the method), and if the fallback is
@@ -6099,8 +6105,8 @@ impl<'db> Type<'db> {
             // means that class-level attributes (the fallback) can shadow non-data descriptors
             // on metaclasses. However, for instances, the policy is set to `No`, because we do
             // allow instance-level attributes to shadow class-level non-data descriptors. This
-            // would require us to statically infer if an instance attribute is always set, which
-            // is something we currently don't attempt to do.
+            // requires proving that storage is always present. A host can supply that fact
+            // when it constructs the instance type.
             (
                 Place::Defined(_),
                 AttributeKind::NormalOrNonDataDescriptor,
@@ -6108,12 +6114,14 @@ impl<'db> Type<'db> {
                     definedness: Definedness::AlwaysDefined,
                     ..
                 }),
-            ) if policy == InstanceFallbackShadowsNonDataDescriptor::Yes => member_lookup_result(
-                db,
-                fallback.with_qualifiers(fallback_qualifiers),
-                fallback_error,
-                fallback_properties,
-            ),
+            ) if policy == InstanceFallbackShadowsNonDataDescriptor::Yes || guaranteed_storage => {
+                member_lookup_result(
+                    db,
+                    fallback.with_qualifiers(fallback_qualifiers),
+                    fallback_error,
+                    fallback_properties,
+                )
+            }
 
             // `meta_attr` is *not* a data descriptor. The `fallback` symbol is either possibly
             // unbound or the policy argument is `No`. In both cases, the `fallback` type does
@@ -12428,6 +12436,8 @@ bitflags! {
         /// class and `type[C]` when read through a receiver that includes subclasses and could see
         /// an override.
         const NESTED_CLASS = 1 << 8;
+        /// A field guaranteed to be stored directly on the instance.
+        const GUARANTEED_INSTANCE_STORAGE = 1 << 9;
     }
 }
 

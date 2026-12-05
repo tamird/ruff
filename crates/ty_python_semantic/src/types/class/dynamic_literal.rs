@@ -96,6 +96,9 @@ pub enum DynamicClassAnchor<'db> {
     /// is the `value` of the assignment, so we can get its range from the definition.
     Definition(Definition<'db>),
 
+    /// An instance type with fields supplied by the embedding application.
+    Host(Box<HostClass<'db>>),
+
     /// The call is "dangling" (not assigned to a variable).
     ///
     /// The [`DynamicClassScopeOffset`] locates the call relative to the enclosing scope,
@@ -110,6 +113,48 @@ pub enum DynamicClassAnchor<'db> {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub struct HostClass<'db> {
+    anchor: Definition<'db>,
+    base: [Type<'db>; 1],
+    fields: Box<[(Name, Type<'db>)]>,
+}
+
+impl<'db> Type<'db> {
+    /// Models an instance of a nominal subclass whose fields are stored directly
+    /// on the instance. Fields are present from construction and cannot be assigned
+    /// through the instance. Inherited data descriptors still take precedence.
+    ///
+    /// `anchor` identifies the source declaration represented by the instance.
+    /// Field names must be unique. `base` is the type of the base class object.
+    pub fn instance_with_read_only_fields(
+        db: &'db dyn Db,
+        anchor: Definition<'db>,
+        name: Name,
+        base: Type<'db>,
+        fields: Box<[(Name, Type<'db>)]>,
+    ) -> Self {
+        let class = DynamicClassLiteral::new(
+            db,
+            name,
+            DynamicClassAnchor::Host(Box::new(HostClass {
+                anchor,
+                base: [base],
+                fields,
+            })),
+            Box::default(),
+            false,
+            None,
+        );
+        let environment = ProgramEnvironment::from_file(anchor.program_file(db));
+        Self::instance(
+            db,
+            &environment,
+            ClassLiteral::Dynamic(class).default_specialization(db),
+        )
+    }
+}
+
 impl<'db> DynamicClassAnchor<'db> {
     fn recursive_type_normalized_impl(
         &self,
@@ -120,6 +165,21 @@ impl<'db> DynamicClassAnchor<'db> {
     ) -> Option<Self> {
         match self {
             Self::Definition(definition) => Some(Self::Definition(*definition)),
+            Self::Host(host) => {
+                let normalize = |ty: Type<'db>| {
+                    let ty = ty.recursive_type_normalized_impl(db, env, div, true);
+                    if nested { ty } else { Some(ty.unwrap_or(div)) }
+                };
+                Some(Self::Host(Box::new(HostClass {
+                    anchor: host.anchor,
+                    base: [normalize(host.base[0])?],
+                    fields: host
+                        .fields
+                        .iter()
+                        .map(|(name, ty)| Some((name.clone(), normalize(*ty)?)))
+                        .collect::<Option<_>>()?,
+                })))
+            }
             Self::ScopeOffset {
                 scope,
                 offset,
@@ -169,7 +229,7 @@ impl<'db> DynamicClassLiteral<'db> {
     pub(crate) fn definition(self, db: &'db dyn Db) -> Option<Definition<'db>> {
         match self.anchor(db) {
             DynamicClassAnchor::Definition(definition) => Some(*definition),
-            DynamicClassAnchor::ScopeOffset { .. } => None,
+            DynamicClassAnchor::ScopeOffset { .. } | DynamicClassAnchor::Host(_) => None,
         }
     }
 
@@ -177,6 +237,7 @@ impl<'db> DynamicClassLiteral<'db> {
     pub(crate) fn scope(self, db: &'db dyn Db) -> ScopeId<'db> {
         match self.anchor(db) {
             DynamicClassAnchor::Definition(definition) => definition.scope(db),
+            DynamicClassAnchor::Host(host) => host.anchor.scope(db),
             DynamicClassAnchor::ScopeOffset { scope, .. } => *scope,
         }
     }
@@ -232,6 +293,7 @@ impl<'db> DynamicClassLiteral<'db> {
         match self.anchor(db) {
             // For dangling calls, bases are stored directly on the anchor.
             DynamicClassAnchor::ScopeOffset { explicit_bases, .. } => explicit_bases.as_ref(),
+            DynamicClassAnchor::Host(host) => &host.base,
             // For assigned calls, use deferred inference.
             DynamicClassAnchor::Definition(_) => deferred_explicit_bases(db, self),
         }
@@ -247,6 +309,10 @@ impl<'db> DynamicClassLiteral<'db> {
     /// Returns the range of the `type()` call expression that created this class.
     pub(crate) fn header_range(self, db: &'db dyn Db) -> TextRange {
         let anchor = match self.anchor(db) {
+            DynamicClassAnchor::Host(host) => {
+                let module = parsed_module(db, self.scope(db).python_file(db)).load(db);
+                return host.anchor.focus_range(db, &module).range();
+            }
             DynamicClassAnchor::Definition(definition) => {
                 DynamicClassHeaderAnchor::Definition(*definition)
             }
@@ -468,10 +534,20 @@ impl<'db> DynamicClassLiteral<'db> {
 
     /// Look up an instance member defined directly on this class (not inherited).
     ///
-    /// Namespace entries are class attributes, not values stored directly on instances.
-    #[expect(clippy::unused_self)]
-    pub(super) fn own_instance_member(self, _db: &'db dyn Db, _name: &str) -> Member<'db> {
-        Member::unbound()
+    /// Namespace entries from `type()` are class attributes. Only host classes
+    /// supply values stored directly on instances.
+    pub(super) fn own_instance_member(self, db: &'db dyn Db, name: &str) -> Member<'db> {
+        let DynamicClassAnchor::Host(host) = self.anchor(db) else {
+            return Member::unbound();
+        };
+        host.fields
+            .iter()
+            .find(|(field, _)| field == name)
+            .map_or_else(Member::unbound, |(_, ty)| Member {
+                inner: Place::declared(*ty).with_qualifiers(
+                    TypeQualifiers::FINAL | TypeQualifiers::GUARANTEED_INSTANCE_STORAGE,
+                ),
+            })
     }
 
     /// Try to compute the MRO for this dynamic class.
