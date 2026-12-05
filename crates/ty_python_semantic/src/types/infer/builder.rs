@@ -6682,6 +6682,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             requires_overload_evaluation.then_some(candidates),
             constraints,
             call_expression_tcx,
+            &[],
         );
 
         // If we are not inferring against multiple overloads, we can infer the arguments
@@ -6738,6 +6739,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             None,
             constraints,
             call_expression_tcx,
+            &[],
         );
         self.infer_all_argument_types(
             ast_arguments,
@@ -6776,8 +6778,44 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             Some(candidates),
             constraints,
             call_expression_tcx,
+            &[],
         );
 
+        // Let other arguments constrain a bounded parameter before a fresh list's
+        // elements are widened against its upper bound.
+        let mut deferred = SmallVec::<[usize; 2]>::new();
+        let bounded = |context: &ArgumentTypeContext<'db>| {
+            let ArgumentTypeContext::Standard {
+                raw_parameter_type: Type::TypeVar(var),
+                context,
+                fallback: _,
+            } = context
+            else {
+                return false;
+            };
+            context.kind() == TypeContextKind::Validity && !var.typevar(db).is_self(db)
+        };
+        for (index, (argument, context)) in ast_arguments
+            .clone()
+            .zip(arguments_tcx.iter_mut())
+            .enumerate()
+        {
+            if argument_types.len() > 1
+                && generic_arguments.contains(&index)
+                && matches!(argument.value(), ast::Expr::List(_))
+                && context.as_ref().is_some_and(|context| match context {
+                    MatchingArgumentTypeContext::Unique(context) => {
+                        context.as_ref().is_some_and(bounded)
+                    }
+                    MatchingArgumentTypeContext::Many(contexts) => {
+                        contexts.iter().flatten().any(bounded)
+                    }
+                })
+            {
+                *context = None;
+                deferred.push(index);
+            }
+        }
         let mut iteration = 0;
         let mut next_bindings = bindings.clone();
         let mut prev_argument_types = Cow::Borrowed(&*argument_types);
@@ -6827,7 +6865,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // The number of occurrences of inferable typevars forms an upper bound for the number
             // of fixpoint iterations, and so if the types have converged, or we have reached the
             // upper bound, we are done.
-            if inferred_types_converged || iteration == fixpoint_iteration_limit {
+            let has_deferred_arguments = iteration == 0 && !deferred.is_empty();
+            if (inferred_types_converged && !has_deferred_arguments)
+                || iteration == fixpoint_iteration_limit
+            {
                 break (speculative_builder, next_argument_types);
             }
 
@@ -6838,6 +6879,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 Some(candidates),
                 constraints,
                 call_expression_tcx,
+                &deferred,
             );
 
             // If the argument constraints have converged, the inferred types will be identical,
@@ -6872,6 +6914,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 None,
                 constraints,
                 call_expression_tcx,
+                &deferred,
             );
 
             self.infer_all_argument_types(
@@ -6901,6 +6944,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         candidates: Option<&'bindings OverloadSet>,
         constraints: &ConstraintSetBuilder<'db>,
         call_expression_tcx: TypeContext<'db>,
+        deferred: &[usize],
     ) -> SmallVec<[Option<MatchingArgumentTypeContext<'db>>; 2]> {
         let db = self.db();
         let env = self.program_environment();
@@ -6949,6 +6993,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             argument_index,
                             call_expression_tcx,
                             cache,
+                            deferred.contains(&argument_index),
                         )
                     });
                 Some(match contexts.exactly_one() {
@@ -7000,9 +7045,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             match argument_tcx {
                 MatchingArgumentTypeContext::Unique(argument_tcx) => {
-                    let tcx = argument_tcx.map_or_default(ArgumentTypeContext::type_context);
                     let had_failed_call = self.context.has_failed_call();
-                    let inferred_ty = infer_argument_ty(self, (argument_index, ast_argument, tcx));
+                    let inferred_ty = self.infer_call_argument_with_context(
+                        argument_index,
+                        ast_argument,
+                        *argument_tcx,
+                        infer_argument_ty,
+                    );
                     // If this parameter cannot constrain the call's specialization and its
                     // context is independent of the proposed return type, then keep its
                     // diagnostics, but do not let its recovery invalidate union narrowing.
@@ -7010,7 +7059,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         && self.context.has_failed_call()
                         && matches!(mode, CallArgumentInferenceMode::CommitSingleSignature)
                         && let Some(ArgumentTypeContext::Standard {
-                            raw_parameter_type, ..
+                            raw_parameter_type,
+                            context: _,
+                            fallback: _,
                         }) = *argument_tcx
                         && !any_over_type_expanding_aliases(
                             self.db(),
@@ -7074,12 +7125,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             continue;
                         }
 
-                        let tcx = argument_tcx.map_or_default(ArgumentTypeContext::type_context);
-
                         let mut speculative_builder = self.speculate();
-                        let inferred_ty = infer_argument_ty(
-                            &mut speculative_builder,
-                            (argument_index, ast_argument, tcx),
+                        let inferred_ty = speculative_builder.infer_call_argument_with_context(
+                            argument_index,
+                            ast_argument,
+                            *argument_tcx,
+                            infer_argument_ty,
                         );
 
                         insert_argument_ty(
@@ -7098,6 +7149,23 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
             }
+        }
+    }
+
+    fn infer_call_argument_with_context(
+        &mut self,
+        index: usize,
+        expression: &ast::Expr,
+        context: Option<ArgumentTypeContext<'db>>,
+        infer: &mut dyn FnMut(&mut Self, ArgExpr<'db, '_>) -> Type<'db>,
+    ) -> Type<'db> {
+        let tcx = context.map_or_default(ArgumentTypeContext::type_context);
+        if let Some(fallback) = context.and_then(ArgumentTypeContext::fallback_type_context) {
+            self.infer_with_type_context_fallback(tcx, fallback, |builder, tcx| {
+                infer(builder, (index, expression, tcx))
+            })
+        } else {
+            infer(self, (index, expression, tcx))
         }
     }
 
