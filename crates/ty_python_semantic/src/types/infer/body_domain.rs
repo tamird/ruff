@@ -33,8 +33,8 @@ use crate::types::signatures::{
 };
 use crate::types::string_annotation::SourceAnnotation;
 use crate::types::{
-    CallArguments, KnownClass, MemberLookupPolicy, Parameter, ParameterKind, Parameters, Signature, Type,
-    TypeCheckDiagnostics, UnionType,
+    CallArguments, ClassLiteral, KnownClass, MemberLookupPolicy, Parameter, ParameterKind,
+    Parameters, Signature, Type, TypeCheckDiagnostics, UnionType,
 };
 use crate::{Db, ProgramEnvironment, SemanticModel};
 
@@ -973,13 +973,21 @@ fn supported_body(
     }
 
 
-    fn nonlocal_callee(db: &dyn Db, function: FunctionType<'_>, value: &ast::Expr) -> bool {
+    fn nonlocal_callee(
+        db: &dyn Db,
+        function: FunctionType<'_>,
+        value: &ast::Expr,
+        has_no_arguments: bool,
+    ) -> bool {
         let model = SemanticModel::new(db, function.program_file(db));
         match value.inferred_type(&model) {
             Some(Type::ClassLiteral(class)) => {
-                [KnownClass::List, KnownClass::Dict, KnownClass::Str]
-                    .into_iter()
-                    .any(|known| class.is_known(db, known))
+                // A call to a known class with no arguments cannot pass a projected
+                // parameter to its constructor. Resolve the result by ordinary inference.
+                (has_no_arguments && matches!(class, ClassLiteral::Static(_)))
+                    || [KnownClass::List, KnownClass::Dict, KnownClass::Str]
+                        .into_iter()
+                        .any(|known| class.is_known(db, known))
             }
             Some(Type::FunctionLiteral(callee)) => function_callee(db, function, callee),
             Some(ty) => callable_entry(db, &model.program_environment(), ty),
@@ -1017,7 +1025,7 @@ fn supported_body(
     ) -> bool {
         match value {
             ast::Expr::Name(name) => {
-                !locals.contains(&name.id.as_str()) && nonlocal_callee(db, function, value)
+                !locals.contains(&name.id.as_str()) && nonlocal_callee(db, function, value, false)
             }
             ast::Expr::If(conditional) => {
                 assigned_callee(db, function, locals, &conditional.body)
@@ -1381,7 +1389,12 @@ fn supported_body(
                             {
                                 return false;
                             }
-                        } else if !nonlocal_callee(db, function, &call.func) {
+                        } else if !nonlocal_callee(
+                            db,
+                            function,
+                            &call.func,
+                            call.arguments.is_empty(),
+                        ) {
                             return false;
                         }
                     }
