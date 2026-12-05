@@ -1,0 +1,27 @@
+load("//bazel:cargo_metadata.bzl", "cargo_metadata_files")
+
+load("//bazel:mdtest.bzl", "mdtest_fixtures")
+load("//bazel:rust_crate.bzl", "MDTEST_OPTIONS", "RUST_TEST_CPUS")
+
+cargo_metadata_files()
+
+RUFF_FIXTURES = glob(["resources/mdtest/**/*.md"])
+
+filegroup(
+    name = "mdtest_sources",
+    srcs = RUFF_FIXTURES,
+    visibility = ["//crates/ty_python_semantic:__pkg__"],
+)
+
+test_suite(
+    name = "pull_types",
+    tests = mdtest_fixtures(
+        name = "pull_types",
+        harness = "//crates/ty_python_semantic:mdtest",
+        data = RUFF_FIXTURES,
+        fixture_roots = {"ruff_pull_types": "resources/mdtest"},
+        test_cpus = RUST_TEST_CPUS,
+        test_options = MDTEST_OPTIONS,
+    ),
+    visibility = ["//crates/ty_python_semantic:__pkg__"],
+)

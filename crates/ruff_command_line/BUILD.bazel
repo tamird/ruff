@@ -1,0 +1,8 @@
+load("//bazel:rust_crate.bzl", "rust_crate")
+
+rust_crate(
+    name = "ruff_command_line",
+    deps = [
+        "//crates/ty_static:ty_static",
+    ],
+)
