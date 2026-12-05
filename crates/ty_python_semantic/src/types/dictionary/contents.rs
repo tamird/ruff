@@ -3,7 +3,7 @@
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast as ast;
 use ruff_python_ast::HasNodeIndex;
-use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::helpers::{any_over_body, any_over_expr};
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_text_size::{Ranged, TextRange};
@@ -349,6 +349,16 @@ impl<'db> ContentsValue<'db> {
         }) {
             return Self::Unavailable;
         }
+        Self::from_fresh_expression(db, env, scope, value, inference)
+    }
+
+    fn from_fresh_expression(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        scope: ScopeId<'db>,
+        value: &ast::Expr,
+        inference: &StatementInference<'db>,
+    ) -> Self {
         let mut pending = false;
         let observed =
             DictionaryItems::expression(db, env, scope, value, None, &mut |expression| {
@@ -1185,6 +1195,22 @@ fn frozen_exported_field_contents<'db>(
             return Some(ContentsValue::Pending);
         }
         checked_keyword_field_factory(db, scope, call, &inference)?;
+        let env = ProgramEnvironment::from_scope(scope);
+        let target = assignment.target(&module).node_index().load();
+        if fresh_dictionary_syntax(&keyword.value)
+            && call.arguments.args.is_empty()
+            && call.arguments.keywords.iter().all(|keyword| keyword.arg.is_some())
+            // With no other reference to the holder, neither the fresh dictionary nor
+            // its containing record can be accessed between construction and freezing.
+            && !any_over_body(module.suite(), |expr| {
+                matches!(expr, ast::Expr::Name(reference)
+                    if reference.id == name && reference.node_index().load() != target)
+            })
+        {
+            return Some(ContentsValue::from_fresh_expression(
+                db, &env, scope, &keyword.value, &inference,
+            ));
+        }
         if keyword.value.is_dict_expr() {
             // A final, first assignment cannot expose this literal after the call.
             if !matches!(module.suite().last(), Some(ast::Stmt::Assign(last))
@@ -1192,7 +1218,6 @@ fn frozen_exported_field_contents<'db>(
             {
                 return None;
             }
-            let env = ProgramEnvironment::from_scope(scope);
             if std::iter::once(keyword).chain(keywords).any(|keyword| {
                 keyword.arg.is_none()
                     || !inert_field_argument(db, &env, &keyword.value, &|expression| {
@@ -2903,6 +2928,20 @@ fn retained_source_contents<'db>(
         inference.try_expression_type(source)?,
         reachability,
     ))
+}
+
+/// Forms that allocate when the ordinary dictionary observation succeeds.
+fn fresh_dictionary_syntax(expression: &ast::Expr) -> bool {
+    match expression {
+        ast::Expr::Dict(_) => true,
+        ast::Expr::Call(call) => call.arguments.is_empty(),
+        ast::Expr::BinOp(binary) => {
+            binary.op == ast::Operator::BitOr
+                && fresh_dictionary_syntax(&binary.left)
+                && fresh_dictionary_syntax(&binary.right)
+        }
+        _ => false,
+    }
 }
 
 fn retained_keyword_source<'ast>(
