@@ -48,6 +48,11 @@ pub trait Db: PythonCoreDb {
         false
     }
 
+    /// Supplies runtime names from a module in the requesting file's environment.
+    fn runtime_namespace<'db>(&'db self, _file: ProgramFile<'db>) -> Option<ProgramFile<'db>> {
+        None
+    }
+
     /// Overrides a name in the builtin namespace of an embedded program.
     /// `None` selects ordinary Python lookup; `Some(Unresolved)` hides that name.
     fn provided_builtin<'db>(
