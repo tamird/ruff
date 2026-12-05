@@ -189,16 +189,25 @@ else:
     reveal_type(x)  # revealed: Never
 ```
 
-## Mutable Truthiness
+## Repeated Truthiness Checks
 
 ### Truthiness of Instances
 
-The boolean value of an instance is not always consistent. For example, `__bool__` can be customized
-to return random values, or in the case of a `list()`, the result depends on the number of elements
-in the list. Therefore, these types should not be narrowed by `if x` or `if not x`.
+Truthiness can change between evaluations. A list may be mutated, and a custom `__bool__` method may
+return different results on successive calls. A truthy check after a falsy check does not eliminate
+such a value, even when its class is final.
 
 ```py
-class A: ...
+from typing import final
+
+@final
+class A(int):
+    state: bool = False
+
+    def __bool__(self) -> bool:
+        self.state = not self.state
+        return self.state
+
 class B: ...
 
 def f(x: A | B):
@@ -216,6 +225,28 @@ def f(x: A | B):
         reveal_type(x)  # revealed: A | B
     else:
         reveal_type(x)  # revealed: (A & ~AlwaysTruthy & ~AlwaysFalsy) | (B & ~AlwaysTruthy & ~AlwaysFalsy)
+```
+
+A range has a fixed length. If `mask and payload` returns the range, it was empty and cannot pass
+the later truthiness check.
+
+```py
+def range_result(mask: range, payload: str | None) -> str:
+    selected = mask and payload
+    if selected:
+        return selected
+    return ""
+```
+
+An `int` annotation includes subclasses that override `__bool__`. Successive checks can return
+different results for such a subclass, so `selected` can still be an `int` at the return.
+
+```py
+def open_int_result(mask: int, payload: str | None) -> str:
+    selected = mask and payload
+    if selected:
+        return selected  # error: [invalid-explicit-return]
+    return ""
 ```
 
 ### Truthiness of Types

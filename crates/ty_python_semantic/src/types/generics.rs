@@ -11,8 +11,12 @@ use smallvec::SmallVec;
 use crate::types::callable::walk_callable_type;
 use crate::types::class::ClassType;
 use crate::types::class_base::ClassBase;
-use crate::types::constraints::projection::{ProjectionError, SolutionBudget, SolutionProjection};
-use crate::types::constraints::resolution::{SolutionType, resolve_solution};
+use crate::types::constraints::projection::{
+    ProjectionBudget, ProjectionError, SolutionBudget, SolutionProjection, SpecializationCandidates,
+};
+use crate::types::constraints::resolution::{
+    SolutionType, resolve_merged_solution, resolve_solution,
+};
 use crate::types::constraints::{
     CandidateSolutions, CandidateTypeVarSolution, ConstraintFailureEvidence, ConstraintProvenance,
     ConstraintSet, ConstraintSetBuilder, Construction, ConstructionBudget,
@@ -506,7 +510,13 @@ impl<'db> GenericContext<'db> {
     /// contains type variables from both contexts.
     pub(crate) fn merge(self, db: &'db dyn Db, other: Self) -> Self {
         let program = self.program(db);
-        debug_assert_eq!(program, other.program(db));
+        // Embedded declarations can combine their own type variables with those from canonical
+        // support files. Each variable retains its definition and binding context; the merged
+        // context only needs a common resolver and platform for later type operations.
+        debug_assert_eq!(
+            program.without_semantic_namespace(db),
+            other.program(db).without_semantic_namespace(db),
+        );
         Self::from_typevar_instances_in_program(
             db,
             program,
@@ -582,9 +592,18 @@ impl<'db> GenericContext<'db> {
         db: &'db dyn Db,
         bound_typevar: BoundTypeVarIdentity<'db>,
     ) -> bool {
-        self.variables_inner(db)
-            .contains_key(&bound_typevar.binder())
+        self.contains_exact(db, bound_typevar) || self.contains_exact(db, bound_typevar.binder())
     }
+
+    /// Checks the complete identity, keeping `ParamSpec` components distinct from their base.
+    pub(crate) fn contains_exact(
+        self,
+        db: &'db dyn Db,
+        bound_typevar: BoundTypeVarIdentity<'db>,
+    ) -> bool {
+        self.variables_inner(db).contains_key(&bound_typevar)
+    }
+
     /// Returns `true` if this generic context contains exactly one `ParamSpec` and no other type
     /// variables.
     ///
@@ -803,7 +822,7 @@ impl<'db> GenericContext<'db> {
                 bound_typevar: BoundTypeVarInstance<'db>,
             ) {
                 let bound_typevar = if bound_typevar.is_paramspec(db) {
-                    bound_typevar.without_paramspec_attr(db)
+                    bound_typevar.paramspec_base(db)
                 } else {
                     bound_typevar
                 };
@@ -994,15 +1013,11 @@ impl<'db> GenericContext<'db> {
     /// Creates a specialization of this generic context. Panics if the length of `types` does not
     /// match the number of typevars in the generic context.
     ///
-    /// You must provide a specific type for each typevar; no defaults are used. (Use
-    /// [`specialize_partial`](Self::specialize_partial) if you might not have types for every
-    /// typevar.)
+    /// You must provide a specific type for each typevar; no defaults are used.
     ///
     /// The types you provide should not mention any of the typevars in this generic context;
-    /// otherwise, you will be left with a partial specialization. (Use
-    /// [`specialize_recursive`](Self::specialize_recursive) if your types might mention typevars
-    /// in this generic context.)
-    pub(crate) fn specialize<'t, T>(self, db: &'db dyn Db, types: T) -> Specialization<'db>
+    /// otherwise, you will be left with a partial specialization.
+    pub fn specialize<'t, T>(self, db: &'db dyn Db, types: T) -> Specialization<'db>
     where
         T: Into<Cow<'t, [Type<'db>]>>,
         'db: 't,
@@ -1384,7 +1399,7 @@ impl<'db> Specialization<'db> {
         self.fields(db).generic_context
     }
 
-    pub(crate) fn types(self, db: &'db dyn Db) -> &'db [Type<'db>] {
+    pub fn types(self, db: &'db dyn Db) -> &'db [Type<'db>] {
         &self.fields(db).types
     }
 
@@ -1565,7 +1580,7 @@ impl<'db> Specialization<'db> {
     /// MRO of `B[int]`.
     fn apply_specialization(self, db: &'db dyn Db, other: Specialization<'db>) -> Self {
         let env = &ProgramEnvironment::from_program(other.generic_context(db).program(db));
-        self.apply_specialization_impl(db, other, false, &ApplyTypeMappingVisitor::new(env))
+        self.apply_specialization_impl(db, other, true, &ApplyTypeMappingVisitor::new(env))
     }
 
     /// Compose specializations while preserving the enclosing transformation's recursion guard.
@@ -1573,15 +1588,17 @@ impl<'db> Specialization<'db> {
         self,
         db: &'db dyn Db,
         other: Specialization<'db>,
-        specialize_self_domain: bool,
+        specialize_typevar_domains: bool,
         visitor: &ApplyTypeMappingVisitor<'_, 'db>,
     ) -> Self {
+        let specialization = if specialize_typevar_domains {
+            ApplySpecialization::specialization(other)
+        } else {
+            ApplySpecialization::PreserveTypeVarDomains(other)
+        };
         let specialized = self.apply_type_mapping_impl(
             db,
-            &TypeMapping::ApplySpecialization(ApplySpecialization::Specialization {
-                specialization: other,
-                specialize_self_domain,
-            }),
+            &TypeMapping::ApplySpecialization(specialization),
             &[],
             visitor,
         );
@@ -1983,21 +2000,19 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             )
                         };
 
-                        self.check_type_pair(
+                        let source_type = self.materialize_constrained_type_argument(
                             db,
-                            self.materialize_constrained_type_argument(
-                                db,
-                                bound_typevar,
-                                source_type,
-                                source_materialization,
-                            ),
-                            self.materialize_constrained_type_argument(
-                                db,
-                                bound_typevar,
-                                target_type,
-                                target_materialization,
-                            ),
-                        )
+                            bound_typevar,
+                            source_type,
+                            source_materialization,
+                        );
+                        let target_type = self.materialize_constrained_type_argument(
+                            db,
+                            bound_typevar,
+                            target_type,
+                            target_materialization,
+                        );
+                        self.check_type_pair(db, source_type, target_type)
                     }
                     TypeVarVariance::Bivariant => self.always(),
                 }
@@ -2495,13 +2510,9 @@ pub enum ApplySpecialization<'a, 'db> {
     },
     Specialization {
         specialization: Specialization<'db>,
-        /// Whether to substitute free owner variables in the declared domain of a retained
-        /// synthetic `Self`.
-        ///
-        /// This is only set when projecting a member from its enclosing generic owner. Ordinary
-        /// specialization preserves that domain as fixed evidence.
-        specialize_self_domain: bool,
     },
+    /// Substitute types without specializing retained type variable bounds or constraints.
+    PreserveTypeVarDomains(Specialization<'db>),
     TypeAlias(Specialization<'db>),
     Partial {
         generic_context: GenericContext<'db>,
@@ -2510,6 +2521,11 @@ pub enum ApplySpecialization<'a, 'db> {
     ReturnCallables(&'a FxIndexMap<BoundTypeVarInstance<'db>, BoundTypeVarInstance<'db>>),
     /// Maps a single type variable to its replacement.
     Single(BoundTypeVarInstance<'db>, Type<'db>, AliasPolicy),
+    /// Shadows substitutions for variables quantified by a retained callable, including nested types.
+    WithBoundVariables {
+        specialization: &'a ApplySpecialization<'a, 'db>,
+        variables: &'a [BoundTypeVarInstance<'db>],
+    },
     /// Selects parameter lists for the current callable's outer signatures. Ordinary type
     /// variable lookups still use the underlying specialization.
     WithBindings {
@@ -2520,19 +2536,24 @@ pub enum ApplySpecialization<'a, 'db> {
 
 impl<'db> ApplySpecialization<'_, 'db> {
     pub(crate) fn specialization(specialization: Specialization<'db>) -> Self {
-        Self::Specialization {
-            specialization,
-            specialize_self_domain: false,
-        }
+        Self::Specialization { specialization }
     }
 
-    pub(crate) fn specialize_self_domain(self) -> bool {
+    /// Whether this specialization maps the domains of retained type variables.
+    ///
+    /// `Partial` also resolves type arguments and solver dependencies, preserving captured
+    /// declarations; its recursion guard substitutes `Never` for a skipped variable. `Single`
+    /// is used for sequent substitutions, whose variance checks do not inspect retained domains.
+    pub(crate) fn specializes_typevar_domains(self) -> bool {
         match self {
-            Self::Specialization {
-                specialize_self_domain,
-                ..
-            } => specialize_self_domain,
-            Self::WithBindings { specialization, .. } => specialization.specialize_self_domain(),
+            Self::Specialization { .. } | Self::TypeAlias(_) => true,
+            Self::WithBindings { specialization, .. } => {
+                specialization.specializes_typevar_domains()
+            }
+            Self::WithBoundVariables {
+                specialization,
+                variables: _,
+            } => specialization.specializes_typevar_domains(),
             _ => false,
         }
     }
@@ -2542,6 +2563,10 @@ impl<'db> ApplySpecialization<'_, 'db> {
         match self {
             Self::ReturnCallables(_) | Self::TypeAlias(_) => true,
             Self::WithBindings { specialization, .. } => specialization.preserves_lazy_signatures(),
+            Self::WithBoundVariables {
+                specialization,
+                variables: _,
+            } => specialization.preserves_lazy_signatures(),
             _ => false,
         }
     }
@@ -2582,7 +2607,8 @@ impl<'db> ApplySpecialization<'_, 'db> {
         bound_typevar: BoundTypeVarInstance<'db>,
     ) -> Option<Type<'db>> {
         match self {
-            ApplySpecialization::Specialization { specialization, .. }
+            ApplySpecialization::Specialization { specialization }
+            | ApplySpecialization::PreserveTypeVarDomains(specialization)
             | ApplySpecialization::TypeAlias(specialization) => {
                 specialization.get(db, bound_typevar)
             }
@@ -2617,6 +2643,15 @@ impl<'db> ApplySpecialization<'_, 'db> {
                     None
                 }
             }
+            ApplySpecialization::WithBoundVariables {
+                specialization,
+                variables,
+            } => variables
+                .iter()
+                .copied()
+                .find(|variable| variable.is_same_typevar_as(db, bound_typevar))
+                .map(Type::TypeVar)
+                .or_else(|| specialization.get(db, bound_typevar)),
             ApplySpecialization::WithBindings { specialization, .. } => {
                 specialization.get(db, bound_typevar)
             }
@@ -2626,7 +2661,8 @@ impl<'db> ApplySpecialization<'_, 'db> {
     /// Convert this specialization mapping to a concrete specialization over its own generic context.
     pub(crate) fn as_specialization(self, db: &'db dyn Db) -> Option<Specialization<'db>> {
         match self {
-            ApplySpecialization::Specialization { specialization, .. }
+            ApplySpecialization::Specialization { specialization }
+            | ApplySpecialization::PreserveTypeVarDomains(specialization)
             | ApplySpecialization::TypeAlias(specialization) => Some(specialization),
             ApplySpecialization::Partial {
                 generic_context, ..
@@ -2642,6 +2678,24 @@ impl<'db> ApplySpecialization<'_, 'db> {
             ApplySpecialization::ReturnCallables(_)
             | ApplySpecialization::Single(..)
             | ApplySpecialization::ArgumentHint { .. } => None,
+            ApplySpecialization::WithBoundVariables {
+                specialization,
+                variables: _,
+            } => {
+                let underlying = specialization.as_specialization(db)?;
+                let context = underlying.generic_context(db);
+                let types = context
+                    .variables(db)
+                    .map(|variable| self.get(db, variable).unwrap_or(Type::TypeVar(variable)))
+                    .collect::<Box<[_]>>();
+                Some(Specialization::new(
+                    db,
+                    context,
+                    types,
+                    underlying.materialization_kind(db),
+                    underlying.tuple_inner(db),
+                ))
+            }
             ApplySpecialization::WithBindings { specialization, .. } => {
                 specialization.as_specialization(db)
             }
@@ -2882,6 +2936,16 @@ pub(crate) struct TypeVarInference<'db> {
 // The Salsa heap is tracked separately.
 impl get_size2::GetSize for TypeVarInference<'_> {}
 
+/// How a consumer projects a type variable into the merged specialization.
+pub(crate) enum TypeVarProjection<'db> {
+    /// Use the inferred type, or its default when inference provides none.
+    Inferred,
+    /// Replace the inferred type, resolving dependencies on the other selected types.
+    Override(Type<'db>),
+    /// Preserve this variable as a generic parameter of a partially applied callable.
+    Retain,
+}
+
 impl<'db> TypeVarInference<'db> {
     /// Whether inference supplied a type for this variable, before applying defaults.
     pub(super) fn has_inferred_type(
@@ -2892,6 +2956,57 @@ impl<'db> TypeVarInference<'db> {
         self.generic_context(db)
             .variable_index(db, typevar)
             .is_some_and(|index| self.merged_types(db)[index].is_some())
+    }
+
+    /// Preserve an unresolved argument's placeholder when the call result cannot yet be inferred.
+    ///
+    /// A recursive query or pending narrowing may supply a bare placeholder for an argument such as
+    /// `list[T]`. It gives the solver no evidence for `T`. If the result also depends on `T`,
+    /// applying the usual default would make that default part of the loop's fixed point. Keep
+    /// the placeholder at the top level until the argument query produces usable evidence.
+    pub(crate) fn deferred_return_type(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        return_type: Type<'db>,
+        argument_relations: impl Iterator<Item = (Type<'db>, Type<'db>)>,
+    ) -> Option<Type<'db>> {
+        let inferred_types = self.merged_types(db);
+        if !inferred_types.contains(&None) {
+            return None;
+        }
+
+        argument_relations
+            .filter_map(|(formal, actual)| {
+                if !actual.is_divergent()
+                    || actual.materialized_divergent_fallback().is_some()
+                    || formal.is_type_var()
+                {
+                    return None;
+                }
+
+                self.generic_context(db)
+                    .variables(db)
+                    .zip(inferred_types)
+                    .any(|(variable, inferred)| {
+                        inferred.is_none()
+                            && !variable.is_paramspec(db)
+                            && !variable.is_typevartuple(db)
+                            && formal
+                                .variance_of(db, env, variable.identity(db))
+                                .evaluate(db)
+                                != TypeVarVariance::Bivariant
+                            && return_type
+                                .variance_of(db, env, variable.identity(db))
+                                .evaluate(db)
+                                != TypeVarVariance::Bivariant
+                    })
+                    .then_some(actual)
+            })
+            // Preserve a shared placeholder. Distinct recursive origins do not identify one
+            // query to resume, and their union is no longer a bare placeholder.
+            .all_equal_value()
+            .ok()
     }
 
     /// Merge the alternatives into one closed specialization, discarding their correlations and
@@ -2916,7 +3031,7 @@ impl<'db> TypeVarInference<'db> {
             db: &'db dyn Db,
             inference: TypeVarInference<'db>,
         ) -> Specialization<'db> {
-            inference.merged_specialization_with(db, |_, _| None)
+            inference.merged_specialization_with(db, |_, _| TypeVarProjection::Inferred)
         }
 
         merged_specialization_inner(db, self)
@@ -2925,21 +3040,96 @@ impl<'db> TypeVarInference<'db> {
     /// Project the merged inference result into a specialization with explicit handling for each
     /// type variable. Alternatives are merged before applying defaults or the projection hook.
     ///
-    /// The hook receives the type variable and its inferred type, if any. Returning `Some` overrides
-    /// the projection for that variable. Returning `None` uses the inferred type if present,
-    /// otherwise the type variable's default.
+    /// The result is closed except for variables explicitly retained by the hook. Retained
+    /// variables remain generic parameters; other selections may refer to them. Unresolved
+    /// dependencies among the remaining variables recover to their unknown forms.
     pub(crate) fn merged_specialization_with(
         self,
         db: &'db dyn Db,
-        mut choose: impl FnMut(BoundTypeVarInstance<'db>, Option<Type<'db>>) -> Option<Type<'db>>,
+        choose: impl FnMut(BoundTypeVarInstance<'db>, Option<Type<'db>>) -> TypeVarProjection<'db>,
     ) -> Specialization<'db> {
-        let types = self
-            .generic_context(db)
+        self.project_merged_specialization(db, choose, None)
+    }
+
+    /// An explicit receiver can tie its own type parameter to the class parameter.
+    /// For `Box[T]` with `__init__[S: int](self: Box[S])`, even `Box()` produces
+    /// a box of integers. Preserve the bounded variable when substituting T = S, S = T.
+    pub(super) fn constructor_receiver_specialization(
+        self,
+        db: &'db dyn Db,
+    ) -> Specialization<'db> {
+        self.generic_context(db)
+            .specialize_recursive(db, self.merged_types(db).iter().copied())
+    }
+
+    /// Keep missing and unresolved selections provisional when extracting inference evidence.
+    /// A gradual type supplied by an argument remains gradual.
+    pub(crate) fn merged_partial_specialization(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Specialization<'db> {
+        let unspecialized = Type::Dynamic(DynamicType::UnspecializedTypeVar);
+        self.project_merged_specialization(
+            db,
+            |_, inferred| {
+                TypeVarProjection::Override(
+                    inferred
+                        .filter(|ty| !ty.has_provisional_marker(db, env))
+                        .unwrap_or(unspecialized),
+                )
+            },
+            Some(unspecialized),
+        )
+    }
+
+    fn project_merged_specialization(
+        self,
+        db: &'db dyn Db,
+        mut choose: impl FnMut(BoundTypeVarInstance<'db>, Option<Type<'db>>) -> TypeVarProjection<'db>,
+        unresolved_override: Option<Type<'db>>,
+    ) -> Specialization<'db> {
+        let context = self.generic_context(db);
+        let env = ProgramEnvironment::from_program(context.program(db));
+        let mut inferable = Vec::with_capacity(context.len(db));
+        let types = context
             .variables(db)
             .zip(self.merged_types(db).iter().copied())
-            .map(|(typevar, inferred)| choose(typevar, inferred).or(inferred));
+            .map(|(typevar, inferred)| {
+                let selected = match choose(typevar, inferred) {
+                    TypeVarProjection::Inferred => inferred,
+                    TypeVarProjection::Override(ty) => Some(ty),
+                    TypeVarProjection::Retain => return Some(Type::TypeVar(typevar)),
+                };
+                inferable.push(typevar);
+                selected
+            });
+        let selected: Vec<_> = context
+            .variables(db)
+            .zip(context.fill_in_defaults(db, types))
+            .map(|(bound_typevar, solution)| TypeVarSolution {
+                bound_typevar,
+                solution,
+            })
+            .collect();
 
-        self.generic_context(db).specialize_recursive(db, types)
+        // Defaults and the caller's projection apply only to this compatibility result.
+        // Resolve its dependencies without exporting this call's unbound variables or
+        // repeatedly expanding cycles. The original alternatives remain unchanged.
+        let inferable = TypeVarSet::from_typevars(db, inferable);
+        let resolved = resolve_merged_solution(db, &env, inferable, &selected);
+        let unknown = context.unknown_specialization(db, None);
+        context.specialize(
+            db,
+            resolved
+                .iter()
+                .zip(unknown.types(db))
+                .map(|(solution, unknown)| match solution {
+                    SolutionType::Resolved(ty) => *ty,
+                    SolutionType::Unresolved(_) => unresolved_override.unwrap_or(*unknown),
+                })
+                .collect::<Vec<_>>(),
+        )
     }
 }
 
@@ -2990,6 +3180,8 @@ pub(crate) enum TypeVarInferenceFallback {
     TypeVarTuple,
     Unsatisfiable,
     BudgetExceeded,
+    /// A complete parameter signature could not be verified from keyword-only evidence.
+    UnverifiedKeywordProjection,
 }
 
 /// An owned projection before allocating a cached inference result. Correlated callers retain
@@ -3154,6 +3346,12 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                                     builder.env,
                                     builder.constraints,
                                     path_bound,
+                                )
+                            })
+                            .map(|ty| {
+                                builder.remove_inferable_typevar_artifacts_from_solution(
+                                    path_bound.bound_typevar,
+                                    ty,
                                 )
                             });
                         // Only this explicitly merged projection accepts fallback bindings as
@@ -3327,12 +3525,13 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
     ) -> Result<TypeVarInference<'db>, Vec<SpecializationError<'db>>> {
         let db = self.db;
         let mut specialization_errors = Vec::new();
-        let inference = self.solve_pending_projection(choose, |builder, choose| {
-            let solutions = builder.pending.solutions_with(
+        let mut resources = ProjectionBudget::new(budget);
+        let mut inference = self.solve_pending_projection(choose, |builder, choose| {
+            let solutions = builder.pending.solutions_with_shared_budget(
                 db,
                 builder.env,
                 builder.inferable,
-                budget,
+                &mut resources,
                 report_diagnostics,
                 |_variance, path_bound| {
                     choose(path_bound.bound_typevar, Some(path_bound)).unwrap_or_else(|| {
@@ -3341,6 +3540,11 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                             builder.env,
                             builder.constraints,
                             path_bound,
+                        )
+                    }).map(|ty| {
+                        builder.remove_inferable_typevar_artifacts_from_solution(
+                            path_bound.bound_typevar,
+                            ty,
                         )
                     })
                 },
@@ -3389,6 +3593,8 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
             })
         })
         .map_err(|()| specialization_errors)?;
+
+        inference = self.complete_keyword_projection_paths(inference, &mut resources)?;
 
         Ok(self.finish_inference(inference, budget))
     }
@@ -3494,6 +3700,280 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         Ok(inference)
     }
 
+    fn complete_keyword_projection_paths(
+        &self,
+        mut inference: PendingInference<'db, SolutionPaths<'db>>,
+        resources: &mut ProjectionBudget,
+    ) -> Result<PendingInference<'db, SolutionPaths<'db>>, Vec<SpecializationError<'db>>> {
+        let db = self.db;
+        if matches!(
+            inference.solutions,
+            Err(TypeVarInferenceFallback::BudgetExceeded)
+        ) && self.has_missing_keyword_components(&FxHashMap::default())
+        {
+            // Unknown recovery bindings are not complete ParamSpec witnesses. Do not
+            // restart the exhausted search to try to construct one.
+            inference.solutions = Err(TypeVarInferenceFallback::UnverifiedKeywordProjection);
+            return Ok(inference);
+        }
+        let required = match &inference.solutions {
+            Ok(paths) => {
+                if paths.as_slice().is_empty() {
+                    self.has_missing_keyword_components(&inference.merged_types)
+                } else {
+                    paths.as_slice().iter().any(|path| {
+                        let types = path
+                            .solved_typevars
+                            .iter()
+                            .map(|binding| (binding.bound_typevar.identity(db), binding.solution))
+                            .collect();
+                        self.has_missing_keyword_components(&types)
+                    })
+                }
+            }
+            Err(_) => self.has_missing_keyword_components(&inference.merged_types),
+        };
+        if !required {
+            return Ok(inference);
+        }
+        match inference.solutions {
+            Ok(paths) => {
+                let (paths, mut incomplete) = match paths {
+                    SolutionPaths::Complete(paths) => (paths, false),
+                    SolutionPaths::Incomplete(paths) => (paths, true),
+                };
+                let mut unverified = incomplete;
+                let mut completed = Vec::with_capacity(paths.len());
+                let mut merged_types = FxHashMap::default();
+                for mut path in paths {
+                    let mut types = path
+                        .solved_typevars
+                        .iter()
+                        .map(|binding| (binding.bound_typevar.identity(db), binding.solution))
+                        .collect();
+                    match self.infer_keyword_components(
+                        &mut types,
+                        &path.solved_typevars,
+                        resources,
+                    ) {
+                        Ok(true) => {
+                            for variable in self.generic_context.variables(db) {
+                                if !path.solved_typevars.iter().any(|binding| {
+                                    binding.bound_typevar.identity(db) == variable.identity(db)
+                                }) && let Some(solution) = types.get(&variable.identity(db))
+                                {
+                                    path.solved_typevars.push(TypeVarSolution {
+                                        bound_typevar: variable,
+                                        solution: *solution,
+                                    });
+                                }
+                            }
+                            self.merge_solution(&mut merged_types, &path.solved_typevars);
+                            completed.push(path);
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            // An unverified whole signature cannot certify this path. Keep
+                            // already completed paths, but do not claim they are exhaustive.
+                            incomplete = true;
+                            unverified = true;
+                        }
+                    }
+                }
+                if unverified {
+                    // Unvisited alternatives can contain wider caller bindings than the
+                    // completed witnesses. Keep the family, but do not narrow its projection.
+                    merged_types = self.unknown_type_mappings(self.generic_context);
+                } else {
+                    for (identity, variable) in self.generic_context.variables_inner(db) {
+                        if let Some(ty) = merged_types.get_mut(identity) {
+                            *ty = self.remove_inferable_typevar_artifacts_from_solution(
+                                variable.variable,
+                                *ty,
+                            );
+                        }
+                    }
+                }
+                if completed.is_empty() && unverified {
+                    inference.merged_types = merged_types;
+                    inference.solutions =
+                        Err(TypeVarInferenceFallback::UnverifiedKeywordProjection);
+                    return Ok(inference);
+                }
+                if completed.is_empty() && !incomplete {
+                    return Err(Vec::new());
+                }
+                inference.merged_types = merged_types;
+                inference.solutions = Ok(if incomplete {
+                    SolutionPaths::Incomplete(completed)
+                } else {
+                    SolutionPaths::Complete(completed)
+                });
+            }
+            Err(reason) => {
+                // Compatibility mappings have no retained correlation to extend. Preserve
+                // their classification while requiring the same complete-signature proof.
+                if reason == TypeVarInferenceFallback::BudgetExceeded {
+                    if self.has_missing_keyword_components(&inference.merged_types) {
+                        inference.solutions =
+                            Err(TypeVarInferenceFallback::UnverifiedKeywordProjection);
+                    } else {
+                        inference.solutions = Err(reason);
+                    }
+                } else {
+                    let mut seen = FxHashSet::default();
+                    let fixed = self
+                        .generic_context
+                        .variables(db)
+                        .chain(self.pending.referenced_typevars(db, |_| true).iter(db))
+                        .filter_map(|variable| {
+                            inference
+                                .merged_types
+                                .get(&variable.identity(db))
+                                .map(|solution| TypeVarSolution {
+                                    bound_typevar: variable,
+                                    solution: *solution,
+                                })
+                        })
+                        .filter(|binding| seen.insert(binding.bound_typevar.identity(db)))
+                        .collect::<Vec<_>>();
+                    match self.infer_keyword_components(
+                        &mut inference.merged_types,
+                        &fixed,
+                        resources,
+                    ) {
+                        Ok(true) => inference.solutions = Err(reason),
+                        Ok(false) => return Err(Vec::new()),
+                        Err(_) => {
+                            inference.solutions =
+                                Err(TypeVarInferenceFallback::UnverifiedKeywordProjection);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(inference)
+    }
+
+    fn missing_keyword_components(
+        &self,
+        types: &FxHashMap<BoundTypeVarIdentity<'db>, Type<'db>>,
+    ) -> TypeVarSet<'db> {
+        self.pending.referenced_typevars(self.db, |variable| {
+            variable.is_keyword_parameters(self.db)
+                && variable
+                    .paramspec_base(self.db)
+                    .is_inferable(self.db, self.inferable)
+                && !types.contains_key(&variable.paramspec_base(self.db).identity(self.db))
+        })
+    }
+
+    fn has_missing_keyword_components(
+        &self,
+        types: &FxHashMap<BoundTypeVarIdentity<'db>, Type<'db>>,
+    ) -> bool {
+        self.missing_keyword_components(types) != TypeVarSet::None
+    }
+
+    /// Infers complete signatures from keyword-only evidence. `false` proves the call
+    /// constraints unsatisfiable; an error leaves their satisfiability unknown.
+    fn infer_keyword_components(
+        &self,
+        types: &mut FxHashMap<BoundTypeVarIdentity<'db>, Type<'db>>,
+        fixed: &[TypeVarSolution<'db>],
+        resources: &mut ProjectionBudget,
+    ) -> Result<bool, ProjectionError> {
+        let db = self.db;
+        let components = self.missing_keyword_components(types);
+        if components == TypeVarSet::None {
+            return Ok(true);
+        }
+        let bases: Vec<_> = components
+            .iter(db)
+            .map(|component| (component, component.paramspec_base(db)))
+            .collect();
+        let fixed = fixed.to_vec();
+        let remaining = TypeVarSet::from_typevars(
+            db,
+            self.inferable.iter(db).filter(|variable| {
+                !types.contains_key(&variable.identity(db))
+                    && !bases
+                        .iter()
+                        .any(|(_, base)| base.is_same_typevar_as(db, *variable))
+            }),
+        );
+        let candidate_variables =
+            TypeVarSet::from_typevars(db, components.iter(db).chain(remaining.iter(db)));
+        // The top signature admits no calls. It can represent the intersection of unrelated
+        // keyword signatures, but it still needs to satisfy the complete call relation.
+        let fallback = fixed
+            .iter()
+            .copied()
+            .chain(bases.iter().map(|(_, base)| TypeVarSolution {
+                bound_typevar: *base,
+                solution: base.domain(db).top(db),
+            }))
+            .collect();
+        // A keyword projection cannot determine positional behavior. Propose complete
+        // signatures and verify them against the original joint call constraints.
+        let Some(bindings) = self.pending.find_verified_specialization(
+            db,
+            self.env,
+            SpecializationCandidates {
+                inferable: candidate_variables,
+                fixed: &fixed,
+                fallback,
+            },
+            resources,
+            |solved, type_budget| {
+                let mut bindings = fixed.clone();
+                bindings.extend(
+                    solved
+                        .iter()
+                        .copied()
+                        .filter(|binding| binding.bound_typevar.is_inferable(db, remaining)),
+                );
+                for (component, base) in &bases {
+                    let Some(binding) = fixed
+                        .iter()
+                        .find(|binding| {
+                            binding.bound_typevar.identity(db) == component.identity(db)
+                        })
+                        .or_else(|| {
+                            solved.iter().find(|binding| {
+                                binding.bound_typevar.identity(db) == component.identity(db)
+                            })
+                        })
+                    else {
+                        return Ok(None);
+                    };
+                    if let Type::TypedDict(schema) = binding.solution {
+                        type_budget.charge_items(schema.items(db).len())?;
+                    }
+                    let Some(solution) =
+                        Parameters::keyword_projection_witness(db, binding.solution)
+                    else {
+                        return Ok(None);
+                    };
+                    bindings.push(TypeVarSolution {
+                        bound_typevar: *base,
+                        solution,
+                    });
+                }
+                Ok(Some(bindings))
+            },
+        )?
+        else {
+            return Ok(false);
+        };
+        types.extend(
+            bindings
+                .into_iter()
+                .map(|binding| (binding.bound_typevar.identity(db), binding.solution)),
+        );
+        Ok(true)
+    }
+
     fn finish_inference(
         &self,
         inference: PendingInference<'db, SolutionPaths<'db>>,
@@ -3514,6 +3994,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         };
         let complete = matches!(solutions, SolutionPaths::Complete(_));
         let single = complete && solutions.as_slice().len() == 1;
+        let mut all_match_merged = complete && !solutions.as_slice().is_empty();
 
         // The compatibility projection must be cleaned after merging, independently of these
         // alternatives: a bare `U` survives on one path, but is removed from a merged `U | int`.
@@ -3536,8 +4017,8 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                 .zip(resolved)
                 .map(|(binding, ty)| (binding.bound_typevar.identity(db), ty))
                 .collect();
-            if single
-                && generic_context.variables_inner(db).keys().all(|identity| {
+            let matches_merged =
+                generic_context.variables_inner(db).keys().all(|identity| {
                     match (path_types.get(identity), types.get(identity)) {
                         (None, None) => true,
                         (Some(SolutionType::Resolved(resolved)), Some(merged)) => {
@@ -3545,8 +4026,9 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                         }
                         _ => false,
                     }
-                })
-            {
+                });
+            all_match_merged &= matches_merged;
+            if single && matches_merged {
                 return self.typevar_inference(&types, TypeVarInferenceSolutions::Single);
             }
             if single && generic_context.len(db) > budget.type_terms {
@@ -3566,6 +4048,9 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
             );
         }
 
+        if all_match_merged {
+            return self.typevar_inference(&types, TypeVarInferenceSolutions::Single);
+        }
         let paths = paths.into_boxed_slice();
         let solutions = if complete {
             TypeVarInferenceSolutions::Alternatives(paths)
@@ -3659,6 +4144,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
 
     /// Remove inferable type variables introduced by transitivity within the target's binding
     /// context while preserving intentional relationships to other generic contexts.
+    /// Apply this before dependency resolution so transitive terms cannot create spurious cycles.
     pub(crate) fn remove_inferable_typevar_artifacts_from_solution(
         &self,
         target: BoundTypeVarInstance<'db>,
@@ -3869,6 +4355,10 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         ty: Type<'db>,
         variance: TypeVarVariance,
     ) {
+        // A provisional contextual slot carries no evidence about the argument's type.
+        if ty == Type::Dynamic(crate::types::DynamicType::UnspecializedTypeVar) {
+            return;
+        }
         self.insert_hash_map_type_mapping(bound_typevar, ty);
         self.insert_pending_type_mapping(bound_typevar, ty, variance);
     }
@@ -3913,6 +4403,13 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
             |_variance, path_bound| preliminary_solver(path_bound),
         );
 
+        self.analyze_solutions(solutions)
+    }
+
+    fn analyze_solutions(
+        &self,
+        solutions: Result<Solutions<'db>, ProjectionError>,
+    ) -> ConstraintSetAnalysis<'db> {
         match solutions {
             Ok(Solutions::Unsatisfiable(solutions)) => {
                 let failures = solutions
@@ -3984,6 +4481,11 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         })
     }
 
+    /// Returns the constraints accumulated by inference, without its compatibility mappings.
+    pub(crate) fn pending_constraints(&self) -> ConstraintSet<'db, 'c> {
+        self.pending
+    }
+
     /// A cached relation can be compact in its original atom order but expand
     /// exponentially on import. Bound construction in this builder too.
     fn build_constraints<T>(
@@ -4030,7 +4532,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
     ///
     /// Generic unsatisfiability is retained in `pending` rather than reported as a misleading
     /// type-variable declaration error.
-    fn record_constraint_set(&mut self, when: ConstraintSet<'db, 'c>) {
+    pub(super) fn record_constraint_set(&mut self, when: ConstraintSet<'db, 'c>) {
         let budget = ConstructionBudget::default();
         self.pending
             .intersect(self.db, self.constraints.with_budget(&budget), when);
@@ -4575,6 +5077,12 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         visitor: &InferSpecializationVisitor<'db>,
     ) -> Result<(), SpecializationError<'db>> {
         let db = self.db;
+        // A provisional leaf must not select a constraint or override a declared default.
+        if [formal, actual].contains(&Type::Dynamic(
+            crate::types::DynamicType::UnspecializedTypeVar,
+        )) {
+            return Ok(());
+        }
         // TODO: Eventually, the builder will maintain a constraint set, instead of a hash-map of
         // type mappings, to represent the specialization that we are building up. At that point,
         // this method will just need to compare `actual ≤ formal`, using constraint set
@@ -4604,7 +5112,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                 ty.as_typevar().is_some_and(|typevar| {
                     typevar.is_paramspec(db)
                         && typevar
-                            .without_paramspec_attr(db)
+                            .paramspec_base(db)
                             .is_inferable(db, self.inferable)
                 })
             })
@@ -4617,6 +5125,15 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
             TypeVarVariance::Covariant
         } else {
             polarity
+        };
+        let contains_self_or_variadic = |ty| {
+            any_over_type(db, self.env, ty, false, |ty| {
+                ty.as_typevar().is_some_and(|typevar| {
+                    typevar.typevar(db).is_self(db)
+                        || typevar.is_paramspec(db)
+                        || typevar.is_typevartuple(db)
+                })
+            })
         };
 
         let exact = self.constraints.unlimited();
@@ -4684,7 +5201,35 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                 }
             }
 
-            // Compatibility inference for TypeVarTuple, recursive aliases, and gradual union evidence.
+            (
+                formal @ (Type::ProtocolInstance(_) | Type::Union(_)),
+                Type::TypeVar(actual_typevar),
+            ) if polarity.is_covariant()
+                && !actual_typevar.is_inferable(db, self.inferable)
+                && actual_typevar
+                    .typevar(db)
+                    .upper_bound(db, self.env)
+                    .is_some()
+                && (!formal.is_union()
+                    || !self.inferable.iter(db).any(|typevar| {
+                        typevar.is_paramspec(db) || typevar.is_typevartuple(db)
+                    }))
+                && let Some(Some(when)) = self.build_constraints(|builder, build| {
+                    formal
+                        .when_constraint_set_satisfied_by_typevar(
+                            db,
+                            builder.env,
+                            actual_typevar,
+                            build,
+                        )
+                        .map(ConstraintSet::check_budget)
+                        .transpose()
+                }) =>
+            {
+                return self.infer_from_constraint_set(when);
+            }
+
+            // Compatibility inference for variadics, recursive aliases, and gradual union evidence.
             // Other unions use the complete relation above, before either disjointness filter.
             // TODO: Remove these heuristics once the solver handles the remaining inference cases.
             (Type::Union(formal_union), Type::Union(actual_union)) => {
@@ -4705,30 +5250,47 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                 //     reveal_type(g(x))  # revealed: str | int
                 // ```
                 // The generic element can be composite, such as `Sequence[T]` in
-                // `Sequence[T] | None`. Multiple generic elements still need a choice of which
-                // one to match: `T | list[T]` against `int | list[int]` should infer `T = int`.
+                // `Sequence[T] | None`. Multiple generic elements share a relation, including
+                // a single bare variable: `T | list[T]` can infer `T = int` from
+                // `int | list[int]` when other arguments constrain that choice.
+                if actual_union.elements(db).iter().any(|ty| ty.is_type_var()) {
+                    return Ok(());
+                }
                 let types_have_typevars = formal_union
                     .elements(db)
                     .iter()
                     .filter(|ty| ty.has_typevar(db, self.env));
                 let Ok(generic_element) = types_have_typevars.exactly_one() else {
-                    return Ok(());
+                    let mut bare_typevars = formal_union
+                        .elements(db)
+                        .iter()
+                        .filter(|ty| ty.is_type_var());
+                    let has_bare_typevar = bare_typevars.next().is_some();
+                    // Keep all alternatives in one relation so tuple discriminators and later
+                    // arguments constrain the same solution. Zero generic elements need no
+                    // inference; multiple bare variables, Self, and packs retain their rules.
+                    if !formal.has_typevar(db, self.env)
+                        || bare_typevars.next().is_some()
+                        // A gradual alternative can leave the relation unconstrained. Preserve
+                        // the existing gradual result instead of using only the concrete arms.
+                        || (has_bare_typevar
+                            && actual_union.elements(db).iter().any(|ty| {
+                                ty.resolve_type_alias(db).is_dynamic()
+                            }))
+                        || contains_self_or_variadic(formal)
+                        || self
+                            .inferable
+                            .iter(db)
+                            .any(|typevar| typevar.is_paramspec(db) || typevar.is_typevartuple(db))
+                    {
+                        return Ok(());
+                    }
+                    return self.infer_relation(formal, actual, relation_polarity);
                 };
                 // Composite members can infer ordinary type variables, but re-inferring `Self`
                 // can widen the receiver's specialization, and variadic inference must preserve
                 // the caller's parameter pack instead of widening it through another union arm.
-                if !generic_element.is_type_var()
-                    && any_over_type(db, self.env, *generic_element, false, |ty| {
-                        ty.as_typevar().is_some_and(|typevar| {
-                            typevar.typevar(db).is_self(db)
-                                || typevar.is_paramspec(db)
-                                || typevar.is_typevartuple(db)
-                        })
-                    })
-                {
-                    return Ok(());
-                }
-                if actual_union.elements(db).iter().any(|ty| ty.is_type_var()) {
+                if !generic_element.is_type_var() && contains_self_or_variadic(*generic_element) {
                     return Ok(());
                 }
                 let remaining_actual =
@@ -4787,7 +5349,6 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                     .elements(db)
                     .iter()
                     .filter_map(|ty| ty.as_typevar());
-
                 // TODO:
                 // Handling more than one bare typevar is something that we can't handle yet.
                 if bound_typevars.nth(1).is_some() {
@@ -5016,7 +5577,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                             })
                         }
                         // Do not bypass exhausted budgets by retrying recursive inference.
-                        ConstraintSetAnalysis::Constrained(SolutionPaths::BudgetExceeded(_))
+                        ConstraintSetAnalysis::Constrained(SolutionPaths::Incomplete(_))
                         | ConstraintSetAnalysis::BudgetExceeded => false,
                     };
                 if use_legacy_inference {
@@ -5030,7 +5591,12 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                     let mut found_matching_element = false;
                     // One matching positive makes errors from other positives irrelevant;
                     // successful recursive inference alone does not establish assignability.
+                    let redundant_function = actual_intersection
+                        .redundant_function_type_for_callable(db, self.env, formal);
                     for positive in actual_intersection.iter_positive(db) {
+                        if Some(positive) == redundant_function {
+                            continue;
+                        }
                         if let Err(error) = self.infer_map_impl(formal, positive, polarity, visitor)
                         {
                             // TODO: Failed inference can modify both `self.types` and `self.pending`.
@@ -5200,7 +5766,11 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
 
                 // Converting the actual protocol to its nominal origin makes the reversed
                 // comparison impossible: a protocol cannot be assignable to a nominal class.
-                if matches!(formal, Type::ProtocolInstance(_)) && !relation_polarity.is_covariant()
+                // Synthesized protocols have no nominal origin, so their members must also
+                // contribute structural constraints in covariant positions.
+                if matches!(formal, Type::ProtocolInstance(_))
+                    && (!relation_polarity.is_covariant()
+                        || actual_protocol.class_origin(db).is_none())
                 {
                     return self.infer_relation(formal, actual, relation_polarity);
                 }
@@ -5220,17 +5790,36 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                 }
             }
 
-            // Each alternative in a tuple union contributes constraints. The element-wise
-            // tuple path below only accepts a single actual tuple, while the constraint solver
-            // handles the entire union. Variadic type parameters still require legacy inference.
-            (formal @ Type::NominalInstance(formal_instance), actual @ Type::Union(_))
-                if formal_instance.tuple_spec(db, self.env).is_some()
-                    && !self
+            // Each alternative in a nominal union contributes constraints. The structural
+            // paths below only accept a single actual instance, while the constraint solver
+            // handles the entire union. Self and variadics retain their existing inference.
+            // Gradual and unresolved alternatives must not leave only concrete evidence.
+            (
+                formal @ Type::NominalInstance(formal_instance),
+                actual @ Type::Union(actual_union),
+            ) => {
+                let can_infer = if formal_instance.tuple_spec(db, self.env).is_some() {
+                    !self
                         .inferable
                         .iter(db)
-                        .any(|typevar| typevar.is_typevartuple(db)) =>
-            {
-                return self.infer_relation(formal, actual, relation_polarity);
+                        .any(|typevar| typevar.is_typevartuple(db))
+                } else {
+                    // Unrelated parameter packs still use legacy inference. Ordinary variables
+                    // in this comparison can contribute to its projected mapping independently.
+                    !contains_self_or_variadic(formal)
+                        && !contains_self_or_variadic(actual)
+                        && actual_union.elements(db).iter().all(|element| {
+                            // An unresolved query or narrowing can be solved together with
+                            // the concrete alternatives that began the cycle.
+                            (element.is_divergent()
+                                && element.materialized_divergent_fallback().is_none())
+                                || (!element.is_dynamic()
+                                    && !element.has_indeterminate_inference(db, self.env))
+                        })
+                };
+                if can_infer {
+                    return self.infer_relation(formal, actual, relation_polarity);
+                }
             }
 
             // Special case: `formal` and `actual` are both tuples.
@@ -5325,6 +5914,9 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
             }
 
             (Type::NominalInstance(formal_nominal), Type::NominalInstance(actual_nominal)) => {
+                if formal_nominal.provided_instance().is_some() {
+                    return self.infer_relation(formal, actual, relation_polarity);
+                }
                 if let Some(formal_alias) = formal_nominal.class(db, self.env).into_generic_alias()
                 {
                     let formal_origin = formal_alias.origin(db);
@@ -5353,6 +5945,10 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                         return Ok(());
                     }
                 }
+            }
+
+            (formal @ Type::NominalInstance(_), actual @ Type::TypedDict(_)) => {
+                return self.infer_relation(formal, actual, relation_polarity);
             }
 
             (formal @ Type::ProtocolInstance(_), actual) => {
@@ -5457,6 +6053,161 @@ mod tests {
                 TypeVarVariance::Invariant,
             )
         })
+    }
+
+    #[test]
+    fn recursive_specialization_preserves_a_captured_self_domain() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let Type::ClassLiteral(origin) = KnownClass::List.to_class_literal(db, &env) else {
+            panic!("expected the builtin list class literal");
+        };
+        let [u] = create_typevars(db, ["U"]);
+        let bound = KnownClass::List.to_specialized_instance(db, &env, &[Type::TypeVar(u)]);
+        let captured = BoundTypeVarInstance::synthetic_self(
+            db,
+            SelfTypeVarOrigin::Class(origin),
+            bound,
+            BindingContext::Synthetic(env.program(db)),
+        );
+        let context = GenericContext::from_typevar_instances(db, &env, [u]);
+
+        // Skipping U while resolving U -> Self must not replace U inside Self's bound with Never.
+        let specialization = context.specialize_recursive(db, [Some(Type::TypeVar(captured))]);
+        assert_eq!(specialization.get(db, u), Some(Type::TypeVar(captured)));
+    }
+
+    #[test]
+    fn nominal_union_inference_preserves_provisional_arguments() -> anyhow::Result<()> {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let [t] = create_typevars(db, ["T"]);
+        let context = GenericContext::from_typevar_instances(db, &env, [t]);
+        let formal = KnownClass::List.to_specialized_instance(db, &env, &[Type::TypeVar(t)]);
+        let int = KnownClass::Int.to_instance(db, &env);
+        let integers = KnownClass::List.to_specialized_instance(db, &env, &[int]);
+        let pending = Type::pending_narrowing();
+        let materialized_pending = pending.materialize(
+            db,
+            MaterializationKind::Top,
+            &ApplyTypeMappingVisitor::new(&env),
+        );
+        for (marker, bare_expected, nested_expected) in [
+            (Type::any(), Type::unknown(), int),
+            (Type::unknown(), Type::unknown(), int),
+            (
+                Type::Dynamic(DynamicType::UnspecializedTypeVar),
+                Type::unknown(),
+                Type::unknown(),
+            ),
+            (
+                Type::Dynamic(DynamicType::UnknownLambdaParameter),
+                Type::unknown(),
+                Type::unknown(),
+            ),
+            (
+                Type::divergent(salsa::plumbing::Id::from_bits(1)),
+                int,
+                Type::unknown(),
+            ),
+            (pending, int, Type::unknown()),
+            (materialized_pending, Type::unknown(), Type::unknown()),
+        ] {
+            for (alternative, expected) in [
+                (marker, bare_expected),
+                (
+                    KnownClass::List.to_specialized_instance(db, &env, &[marker]),
+                    nested_expected,
+                ),
+            ] {
+                let actual = UnionType::from_two_elements(db, &env, integers, alternative);
+                let constraints = ConstraintSetBuilder::new();
+                let mut builder = SpecializationBuilder::new(db, &env, &constraints, context);
+                builder
+                    .infer(formal, actual)
+                    .map_err(|error| anyhow::anyhow!("unexpected inference error: {error:?}"))?;
+                let inference = builder
+                    .build_inference_with(ReportDiagnostics::No, |_, _| None)
+                    .map_err(|_| anyhow::anyhow!("expected unconstrained inference"))?;
+                assert_eq!(
+                    inference.merged_specialization(db).types(db),
+                    [expected],
+                    "marker={marker:?}, alternative={alternative:?}",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_arguments_defer_only_dependent_uninferred_returns() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let [t, u] = create_typevars(db, ["T", "U"]);
+        let context = GenericContext::from_typevar_instances(db, &env, [t, u]);
+        let inference = TypeVarInference::new(
+            db,
+            context,
+            &[None, Some(KnownClass::Int.to_instance(db, &env))][..],
+            TypeVarInferenceSolutions::Unavailable(TypeVarInferenceFallback::Unconstrained),
+        );
+        let formal = KnownClass::List.to_specialized_instance(db, &env, &[Type::TypeVar(t)]);
+        let unrelated = KnownClass::List.to_specialized_instance(db, &env, &[Type::TypeVar(u)]);
+        let first = Type::divergent(salsa::plumbing::Id::from_bits(1));
+        let second = Type::divergent(salsa::plumbing::Id::from_bits(2));
+        let defer = |return_type, arguments: Vec<_>| {
+            inference.deferred_return_type(db, &env, return_type, arguments.into_iter())
+        };
+
+        assert_eq!(defer(Type::TypeVar(t), vec![(formal, first)]), Some(first));
+        let pending = Type::pending_narrowing();
+        assert_eq!(
+            defer(Type::TypeVar(t), vec![(formal, pending)]),
+            Some(pending)
+        );
+        assert_eq!(defer(Type::TypeVar(u), vec![(formal, pending)]), None);
+        assert_eq!(defer(Type::TypeVar(t), vec![(unrelated, pending)]), None);
+        assert_eq!(
+            defer(Type::TypeVar(t), vec![(Type::TypeVar(t), pending)]),
+            None
+        );
+        assert_eq!(
+            defer(Type::TypeVar(t), vec![(formal, first), (formal, pending)]),
+            None,
+        );
+        let materialized_pending = pending.materialize(
+            db,
+            MaterializationKind::Top,
+            &ApplyTypeMappingVisitor::new(&env),
+        );
+        assert_eq!(
+            defer(Type::TypeVar(t), vec![(formal, materialized_pending)]),
+            None,
+        );
+        assert_eq!(defer(Type::TypeVar(u), vec![(formal, first)]), None);
+        assert_eq!(defer(Type::TypeVar(t), vec![(unrelated, first)]), None);
+        assert_eq!(defer(Type::TypeVar(u), vec![(unrelated, first)]), None);
+        assert_eq!(
+            defer(Type::TypeVar(t), vec![(formal, Type::unknown())]),
+            None
+        );
+        let materialized = first.materialize(
+            db,
+            MaterializationKind::Top,
+            &ApplyTypeMappingVisitor::new(&env),
+        );
+        assert_eq!(defer(Type::TypeVar(t), vec![(formal, materialized)]), None);
+        assert_eq!(
+            defer(Type::TypeVar(t), vec![(formal, first), (formal, first)]),
+            Some(first),
+        );
+        assert_eq!(
+            defer(Type::TypeVar(t), vec![(formal, first), (formal, second)]),
+            None,
+        );
     }
 
     fn exact_alternatives<'db, 'c, const N: usize>(
@@ -5646,6 +6397,45 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_inference_keeps_equal_fallbacks() -> anyhow::Result<()> {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let typevars @ [t, _] = create_typevars(db, ["T", "U"]);
+        let context = GenericContext::from_typevar_instances(db, &env, typevars);
+        let int = KnownClass::Int.to_instance(db, &env);
+        let str = KnownClass::Str.to_instance(db, &env);
+        let constraints = ConstraintSetBuilder::new();
+        let mut builder = SpecializationBuilder::new(db, &env, &constraints, context);
+        builder.record_constraint_set(exact_alternatives(
+            db,
+            &constraints,
+            typevars,
+            [[int, int], [str, int]],
+        ));
+        let inference = builder
+            .build_inference_with(ReportDiagnostics::No, |typevar, bounds| {
+                let lower = bounds.as_ref().and_then(|bounds| bounds.inference_lower());
+                (typevar == t && lower == Some(str)).then_some(PathBoundSolution::BudgetExceeded {
+                    fallback: Some(int),
+                })
+            })
+            .map_err(|_| anyhow::anyhow!("incomplete alternatives remain satisfiable"))?;
+        let TypeVarInferenceSolutions::Incomplete(paths) = inference.solutions(db) else {
+            anyhow::bail!(
+                "expected incomplete alternatives, got {:?}",
+                inference.solutions(db)
+            );
+        };
+        assert_eq!(paths.len(), 2);
+        for path in paths {
+            assert_eq!(path.as_ref(), [Some(Resolved(int)), Some(Resolved(int))]);
+        }
+        assert_eq!(inference.merged_types(db), [Some(int), Some(int)]);
+        Ok(())
+    }
+
+    #[test]
     fn single_inference_defers_unsolved_defaults() -> anyhow::Result<()> {
         let db = setup_db();
         let db = &db;
@@ -5686,7 +6476,11 @@ mod tests {
         );
 
         let specialization = inference.merged_specialization_with(db, |typevar, inferred| {
-            (typevar == u && inferred.is_none()).then_some(str)
+            if typevar == u && inferred.is_none() {
+                TypeVarProjection::Override(str)
+            } else {
+                TypeVarProjection::Inferred
+            }
         });
         assert_eq!(specialization.types(db), [int, str]);
         Ok(())
@@ -5882,6 +6676,245 @@ mod tests {
             );
             assert_eq!(inference.merged_types(db), [Some(Type::unknown())]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn keyword_projection_completion_preserves_native_correlations() -> anyhow::Result<()> {
+        use crate::types::signatures::Parameter;
+        use crate::types::typevar::KeywordProjection;
+
+        let mut db = setup_db();
+        db.write_dedented("/src/a.py", "def f[T, **P](): ...")?;
+        let db = &db;
+        let env = db.program_environment();
+        let context = function_context(db, "f")?;
+        let (value, paramspec) = context
+            .variables(db)
+            .collect_tuple()
+            .ok_or_else(|| anyhow::anyhow!("expected T and P"))?;
+        let int = KnownClass::Int.to_instance(db, &env);
+        let string = KnownClass::Str.to_instance(db, &env);
+        let signature = |ty| {
+            Type::paramspec_value_callable(
+                db,
+                Parameters::standard([
+                    Parameter::keyword_only(Name::new_static("key")).with_annotated_type(ty)
+                ]),
+            )
+        };
+        let first = signature(int);
+        let second = signature(string);
+        let first_shape = first
+            .keyword_projection(db, &env, KeywordProjection::Parameters)
+            .ok_or_else(|| anyhow::anyhow!("expected first keyword shape"))?;
+        let second_shape = second
+            .keyword_projection(db, &env, KeywordProjection::Parameters)
+            .ok_or_else(|| anyhow::anyhow!("expected second keyword shape"))?;
+        for whole_paramspec in [false, true] {
+            let constraints = ConstraintSetBuilder::new();
+            let arm = |ty, full, shape| {
+                ConstraintSet::constrain_typevar_equivalence_bound(
+                    db,
+                    &env,
+                    constraints.unlimited(),
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
+                    value,
+                    ty,
+                )
+                .and(db, constraints.unlimited(), || {
+                    ConstraintSet::constrain_typevar_equivalence_bound(
+                        db,
+                        &env,
+                        constraints.unlimited(),
+                        ConstraintProvenance::INFERRED,
+                        TypeVarSet::All,
+                        if whole_paramspec {
+                            paramspec
+                        } else {
+                            paramspec.keyword_parameters(db)
+                        },
+                        if whole_paramspec { full } else { shape },
+                    )
+                })
+            };
+            let relation = arm(int, first, first_shape).or(db, constraints.unlimited(), || {
+                arm(string, second, second_shape)
+            });
+            let mut builder = SpecializationBuilder::new(db, &env, &constraints, context);
+            builder.record_constraint_set(relation);
+            let inference = builder
+                .build_inference_with(ReportDiagnostics::No, |_, _| None)
+                .map_err(|_| anyhow::anyhow!("expected both complete alternatives"))?;
+            let TypeVarInferenceSolutions::Alternatives(paths) = inference.solutions(db) else {
+                anyhow::bail!(
+                    "expected correlated alternatives, got {:?}",
+                    inference.solutions(db)
+                );
+            };
+            let mut actual = FxHashSet::default();
+            for path in paths {
+                let [
+                    Some(SolutionType::Resolved(value)),
+                    Some(SolutionType::Resolved(paramspec)),
+                ] = path.as_ref()
+                else {
+                    anyhow::bail!("expected complete T and P bindings: {path:?}");
+                };
+                let shape = paramspec
+                    .keyword_projection(db, &env, KeywordProjection::Parameters)
+                    .ok_or_else(|| anyhow::anyhow!("expected complete ParamSpec witness"))?;
+                actual.insert((*value, shape));
+            }
+            assert_eq!(
+                actual,
+                FxHashSet::from_iter([(int, first_shape), (string, second_shape)])
+            );
+            if !whole_paramspec {
+                // Calibrate against real native collection and each real witness proof.
+                // Both witnesses fit individually; the remaining budget must not reset
+                // when completing the next alternative.
+                let budget = SolutionBudget::default();
+                let mut native_resources = ProjectionBudget::new(budget);
+                let native = builder
+                    .pending
+                    .solutions_with_shared_budget(
+                        db,
+                        &env,
+                        context.inferable_typevars(db),
+                        &mut native_resources,
+                        ReportDiagnostics::No,
+                        |_, bound| {
+                            CandidateSolutions::default_solve(db, &env, &constraints, bound).map(
+                                |ty| {
+                                    builder.remove_inferable_typevar_artifacts_from_solution(
+                                        bound.bound_typevar,
+                                        ty,
+                                    )
+                                },
+                            )
+                        },
+                    )
+                    .map_err(|error| anyhow::anyhow!("native collection failed: {error:?}"))?;
+                let Solutions::Constrained(SolutionPaths::Complete(native_paths)) = native else {
+                    anyhow::bail!("expected complete native alternatives: {native:?}");
+                };
+                assert_eq!(native_paths.len(), 2);
+                let native_visits = budget.visits - native_resources.remaining_visits();
+                let mut proof_visits = Vec::new();
+                for path in &native_paths {
+                    let mut types = path
+                        .solved_typevars
+                        .iter()
+                        .map(|binding| (binding.bound_typevar.identity(db), binding.solution))
+                        .collect();
+                    assert!(builder.has_missing_keyword_components(&types));
+                    let mut resources = ProjectionBudget::new(budget);
+                    let verified = builder
+                        .infer_keyword_components(&mut types, &path.solved_typevars, &mut resources)
+                        .map_err(|error| anyhow::anyhow!("witness proof failed: {error:?}"))?;
+                    assert!(verified);
+                    let visits = budget.visits - resources.remaining_visits();
+                    assert!(visits > 0);
+                    proof_visits.push(visits);
+                }
+                let completion_visits = proof_visits
+                    .into_iter()
+                    .max()
+                    .ok_or_else(|| anyhow::anyhow!("expected witness proofs"))?;
+                let mut limited = SpecializationBuilder::new(db, &env, &constraints, context);
+                limited.record_constraint_set(relation);
+                let inference = limited
+                    .solve_pending_with(
+                        SolutionBudget {
+                            visits: native_visits + completion_visits,
+                            ..budget
+                        },
+                        ReportDiagnostics::No,
+                        &mut |_, _| None,
+                    )
+                    .map_err(|_| anyhow::anyhow!("work exhaustion must remain incomplete"))?;
+                let TypeVarInferenceSolutions::Incomplete(paths) = inference.solutions(db) else {
+                    anyhow::bail!(
+                        "expected an incomplete alternative family: {:?}",
+                        inference.solutions(db)
+                    );
+                };
+                assert_eq!(paths.len(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keyword_projection_exhaustion_is_not_a_verified_signature() -> anyhow::Result<()> {
+        use crate::types::signatures::Parameter;
+        use crate::types::typevar::{KeywordProjection, TypeVarNonce};
+
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let identity = TypeVarIdentity::new(
+            db,
+            Name::new_static("P"),
+            None,
+            TypeVarKind::Pep695ParamSpec,
+        );
+        let variable = BoundTypeVarInstance::new(
+            db,
+            TypeVarInstance::new(db, identity, None, Some(TypeVarVariance::Invariant), None),
+            BindingContext::Synthetic(env.program(db)),
+            None,
+            TypeVarNonce::NONE,
+        );
+        let signature = Type::paramspec_value_callable(
+            db,
+            Parameters::standard([Parameter::keyword_only(Name::new_static("key"))
+                .with_annotated_type(KnownClass::Int.to_instance(db, &env))]),
+        );
+        let shape = signature
+            .keyword_projection(db, &env, KeywordProjection::Parameters)
+            .unwrap();
+        let context = GenericContext::from_typevar_instances(db, &env, [variable]);
+        let constraints = ConstraintSetBuilder::new();
+        let mut builder = SpecializationBuilder::new(db, &env, &constraints, context);
+        builder.record_constraint_set(ConstraintSet::constrain_typevar_upper_bound(
+            db,
+            &env,
+            constraints.unlimited(),
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
+            variable.keyword_parameters(db),
+            shape,
+        ));
+        let exhausted = builder
+            .solve_pending_with(
+                SolutionBudget {
+                    visits: 0,
+                    ..SolutionBudget::default()
+                },
+                ReportDiagnostics::No,
+                &mut |_, _| None,
+            )
+            .map_err(|_| anyhow::anyhow!("exhaustion must retain an incomplete inference"))?;
+        assert_eq!(
+            exhausted.solutions(db),
+            &TypeVarInferenceSolutions::Unavailable(
+                TypeVarInferenceFallback::UnverifiedKeywordProjection
+            )
+        );
+        let inferred = builder
+            .build_inference_with(ReportDiagnostics::No, |_, _| None)
+            .map_err(|_| anyhow::anyhow!("expected a verified keyword signature"))?;
+        assert_eq!(
+            inferred.merged_types(db)[0].and_then(|ty| ty.keyword_projection(
+                db,
+                &env,
+                KeywordProjection::Parameters
+            )),
+            Some(shape),
+        );
         Ok(())
     }
 
@@ -6128,6 +7161,11 @@ mod tests {
         assert_eq!(paths.len(), 1);
         assert_eq!(&*paths[0], [Some(Unresolved(Type::TypeVar(u))), None]);
         assert_eq!(inference.merged_types(db), [Some(Type::TypeVar(u)), None]);
+        assert_eq!(inference.merged_specialization(db).types(db), [int, int]);
+        assert_eq!(
+            inference.merged_partial_specialization(db, &env).types(db),
+            [Type::Dynamic(DynamicType::UnspecializedTypeVar); 2],
+        );
         Ok(())
     }
 
@@ -6166,6 +7204,10 @@ mod tests {
         assert_eq!(
             inference.merged_types(db),
             [Some(Type::TypeVar(u)), Some(Type::TypeVar(t))]
+        );
+        assert_eq!(
+            inference.merged_specialization(db).types(db),
+            [Type::unknown(); 2]
         );
         Ok(())
     }
@@ -6208,6 +7250,77 @@ mod tests {
                 Some(Unresolved(Type::TypeVar(t))),
                 Some(Resolved(int))
             ]
+        );
+        assert_eq!(
+            inference.merged_specialization(db).types(db),
+            [Type::unknown(), Type::unknown(), int]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_specialization_preserves_gradual_evidence() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let typevars @ [t, u, _] = create_typevars(db, ["T", "U", "V"]);
+        let context = GenericContext::from_typevar_instances(db, &env, typevars);
+        let int = KnownClass::Int.to_instance(db, &env);
+        let unspecialized = Type::Dynamic(DynamicType::UnspecializedTypeVar);
+        for (merged, expected) in [
+            (
+                [Some(Type::TypeVar(u)), Some(Type::TypeVar(t)), Some(int)],
+                [unspecialized, unspecialized, int],
+            ),
+            (
+                [Some(Type::TypeVar(u)), Some(int), Some(Type::unknown())],
+                [int, int, Type::unknown()],
+            ),
+            (
+                [
+                    None,
+                    Some(Type::any()),
+                    Some(Type::Dynamic(DynamicType::UnknownLambdaParameter)),
+                ],
+                [unspecialized, Type::any(), unspecialized],
+            ),
+        ] {
+            let inference = TypeVarInference::new(
+                db,
+                context,
+                Box::from(merged),
+                TypeVarInferenceSolutions::Unavailable(TypeVarInferenceFallback::Unconstrained),
+            );
+            assert_eq!(
+                inference.merged_partial_specialization(db, &env).types(db),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn merged_specialization_recovers_identity_bindings() -> anyhow::Result<()> {
+        let mut db = setup_db();
+        db.write_dedented("/src/a.py", "def f[T, *Ts, **P](): ...")?;
+        let db = &db;
+        let context = function_context(db, "f")?;
+        let inference = TypeVarInference::new(
+            db,
+            context,
+            context
+                .variables(db)
+                .map(|variable| Some(Type::TypeVar(variable)))
+                .collect::<Box<[_]>>(),
+            TypeVarInferenceSolutions::Unavailable(TypeVarInferenceFallback::TypeVarTuple),
+        );
+        assert_eq!(
+            inference.merged_specialization(db),
+            context.unknown_specialization(db, None),
+        );
+        let env = db.program_environment();
+        assert_eq!(
+            inference.merged_partial_specialization(db, &env).types(db),
+            [Type::Dynamic(DynamicType::UnspecializedTypeVar); 3],
         );
         Ok(())
     }
@@ -6260,6 +7373,19 @@ mod tests {
                 [Some(Resolved(Type::TypeVar(outer))), Some(Resolved(int)),].as_slice(),
                 [Some(Resolved(Type::TypeVar(outer))), Some(Resolved(str)),].as_slice(),
             ])
+        );
+        let [actual_outer, Type::Union(actual)] = inference.merged_specialization(db).types(db)
+        else {
+            anyhow::bail!("expected the outer variable and the merged concrete alternatives");
+        };
+        assert_eq!(*actual_outer, Type::TypeVar(outer));
+        assert_eq!(
+            actual
+                .elements(db)
+                .iter()
+                .copied()
+                .collect::<FxHashSet<_>>(),
+            FxHashSet::from_iter([int, str]),
         );
         Ok(())
     }

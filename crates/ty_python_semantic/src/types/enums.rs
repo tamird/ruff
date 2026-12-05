@@ -1182,7 +1182,7 @@ impl EnumAutoHistory {
         env: &ProgramEnvironment<'db>,
         value: Type<'db>,
     ) -> Self {
-        let current = if let Some(integer) = value.as_int_like_literal() {
+        let current = if let Some(integer) = value.as_int_like_literal(db, env) {
             Self::Literal(integer)
         } else if value.is_subtype_of(db, env, KnownClass::Int.to_instance(db, env)) {
             Self::NonLiteralInt
@@ -2078,7 +2078,7 @@ fn inherited_user_defined_mixin_new<'db>(
             };
             Some(
                 match Type::FunctionLiteral(function)
-                    .apply_optional_owner_specialization_to_member(db, specialization)
+                    .apply_optional_specialization(db, specialization)
                 {
                     Type::FunctionLiteral(function) => EnumMethodBinding::Function(function),
                     _ => EnumMethodBinding::Opaque,

@@ -1703,6 +1703,75 @@ class Container(Generic[K]):
         return result
 ```
 
+## Generic constructor aliases
+
+A bare class alias infers its type arguments, while an explicitly specialized alias keeps its type
+arguments fixed, including type variables from an enclosing class.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from typing import Generic, TypeVar
+
+T = TypeVar("T")
+
+class LegacyBox(Generic[T]):
+    def __init__(self, value: T) -> None: ...
+    def check(self, value: T) -> None:
+        Alias = LegacyBox
+        reveal_type(Alias(1))  # revealed: LegacyBox[int]
+        reveal_type(Alias[T](value))  # revealed: LegacyBox[T@LegacyBox]
+        Alias[T]("wrong")  # error: [invalid-argument-type]
+
+        Fixed = LegacyBox[T]
+        reveal_type(Fixed(value))  # revealed: LegacyBox[T@LegacyBox]
+        Fixed("wrong")  # error: [invalid-argument-type]
+
+        Concrete = LegacyBox[int]
+        reveal_type(Concrete(1))  # revealed: LegacyBox[int]
+        Concrete("wrong")  # error: [invalid-argument-type]
+
+class Box[T]:
+    def __init__(self, value: T) -> None: ...
+    def check(self, value: T) -> None:
+        Alias = Box
+        reveal_type(Alias(1))  # revealed: Box[int]
+        reveal_type(Alias[T](value))  # revealed: Box[T@Box]
+        Alias[T]("wrong")  # error: [invalid-argument-type]
+
+        Fixed = Box[T]
+        reveal_type(Fixed(value))  # revealed: Box[T@Box]
+        Fixed("wrong")  # error: [invalid-argument-type]
+
+        Concrete = Box[int]
+        reveal_type(Concrete(1))  # revealed: Box[int]
+        Concrete("wrong")  # error: [invalid-argument-type]
+```
+
+Inference also works when the constructor explicitly annotates `self`, including from within the
+same generic class.
+
+```py
+V = TypeVar("V")
+
+class AnnotatedLegacyBox(Generic[T]):
+    def __init__(self: "AnnotatedLegacyBox[V]", value: V) -> None:
+        reveal_type(AnnotatedLegacyBox(int("1")))  # revealed: AnnotatedLegacyBox[int]
+
+    def check(self) -> None:
+        reveal_type(AnnotatedLegacyBox(int("1")))  # revealed: AnnotatedLegacyBox[int]
+
+class AnnotatedBox[T]:
+    def __init__[V](self: "AnnotatedBox[V]", value: V) -> None:
+        reveal_type(AnnotatedBox(int("1")))  # revealed: AnnotatedBox[int]
+
+    def check(self) -> None:
+        reveal_type(AnnotatedBox(int("1")))  # revealed: AnnotatedBox[int]
+```
+
 ## Generic constructor inference from overloaded `__init__` self types
 
 ```py
@@ -1737,7 +1806,7 @@ a = ClassSelector(default=MyClass(), class_=MyClass)
 reveal_type(a)  # revealed: ClassSelector[MyClass]
 
 b = ClassSelector(class_=MyClass)
-reveal_type(b)  # revealed: ClassSelector[MyClass | None]
+reveal_type(b)  # revealed: ClassSelector[None | MyClass]
 
 # Explicit constructor specializations still reject incompatible inferred `self` types.
 ClassSelector[int](class_=MyClass)  # error: [invalid-argument-type]
@@ -1745,7 +1814,7 @@ ClassSelector[int](class_=MyClass)  # error: [invalid-argument-type]
 class RequiredClassSelector(Generic[T]):
     def __init__(self: RequiredClassSelector[CT | None], *, class_: type[CT]) -> None: ...
 
-reveal_type(RequiredClassSelector(class_=MyClass))  # revealed: RequiredClassSelector[MyClass | None]
+reveal_type(RequiredClassSelector(class_=MyClass))  # revealed: RequiredClassSelector[None | MyClass]
 ```
 
 ## Inferring type arguments from a union `self` annotation
@@ -1798,6 +1867,45 @@ reveal_type(Invariant[int | str]())  # revealed: Invariant[int | str]
 Invariant[int]()  # error: [invalid-argument-type]
 Invariant[Never]()  # error: [invalid-argument-type]
 Invariant[object]()  # error: [invalid-argument-type]
+```
+
+## Constructor receiver unions preserve keyword evidence
+
+Both positional and keyword values contribute to the inferred type arguments.
+
+`constructors.pyi`:
+
+```pyi
+from typing import Generic, Iterable, TypeVar, overload
+
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+_T = TypeVar("_T")
+_S = TypeVar("_S")
+
+class D(Generic[_K, _V]):
+    @overload
+    def __init__(self: D[_T, _T], pairs: Iterable[list[_T]], /) -> None: ...
+    @overload
+    def __init__(self: D[_T | str, _T | _S], pairs: Iterable[list[_T]], /, **kwargs: _S) -> None: ...
+
+class E(Generic[_K, _V]):
+    def __init__(self: E[_T | str, _T | _S], pairs: Iterable[list[_T]], /, *, extra: _S) -> None: ...
+```
+
+`main.py`:
+
+```py
+from typing import assert_type
+from constructors import D, E
+
+assert_type(D([["one", 1]]), D[int | str, int | str])
+assert_type(D([["one", 1]], two=2), D[str | int, int | str])
+assert_type(E([["one", 1]], extra=2), E[str | int, int | str])
+
+def distinct_keyword_value(extra: bytes) -> None:
+    assert_type(D([["one", 1]], two=extra), D[str | int, int | str | bytes])
+    assert_type(E([["one", 1]], extra=extra), E[str | int, int | str | bytes])
 ```
 
 ## Constrained type variables in a union `self` annotation

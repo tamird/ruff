@@ -326,9 +326,11 @@ impl<'db> TupleType<'db> {
                     .apply_type_mapping_impl(db, type_mapping, tcx, visitor),
             );
         }
+        // The tuple's program owns its nominal class. Mapping its elements from another
+        // namespace must not change that identity, including inside a type variable's bound.
         TupleType::new(
             db,
-            visitor.env,
+            &ProgramEnvironment::from_program(self.program(db)),
             &self
                 .tuple(db)
                 .apply_type_mapping_impl(db, type_mapping, tcx, visitor),
@@ -1184,6 +1186,10 @@ impl<T, V> VariableLengthTuple<T, V> {
         V: Copy,
     {
         self.variable_segment
+    }
+
+    pub(super) fn variable_ref(&self) -> &V {
+        &self.variable_segment
     }
 
     pub(crate) fn prefix_elements(&self) -> &[T] {
@@ -3049,24 +3055,45 @@ impl<'db> TupleSpecBuilder<'db> {
         env: &ProgramEnvironment<'db>,
         other: &TupleSpec<'db>,
     ) -> Self {
+        let union_element = |existing: &mut Type<'db>, new: &Type<'db>| {
+            *existing = UnionType::from_two_elements_leave_aliases(db, env, *existing, *new);
+        };
         match (&mut self, other) {
             (TupleSpecBuilder::Fixed(our_elements), TupleSpec::Fixed(new_elements))
                 if our_elements.len() == new_elements.len() =>
             {
                 for (existing, new) in our_elements.iter_mut().zip(new_elements.all_elements()) {
-                    *existing =
-                        UnionType::from_two_elements_leave_aliases(db, env, *existing, *new);
+                    union_element(existing, new);
                 }
                 self
             }
 
-            // We *could* have a branch here where both `self` and `other` are mixed tuples
-            // with same-length prefixes and same-length suffixes. We *could* zip the two
-            // `prefix` vecs together, unioning each pair of elements to create a new `prefix`
-            // vec, and do the same for the `suffix` vecs. This would preserve the tuple specs
-            // of the union elements more closely. But it's hard to think of a test where this
-            // would actually lead to more precise inference, so it's probably not worth the
-            // complexity.
+            // A forwarded pack can have different types in its fixed ends while retaining
+            // the same length and element types for every specialization of the pack.
+            (
+                TupleSpecBuilder::Variable {
+                    prefix,
+                    segment: VariableSegment::TypeVarTuple(pack),
+                    suffix,
+                },
+                TupleSpec::Variable(other),
+            ) if other
+                .variable()
+                .typevartuple()
+                .is_some_and(|other_pack| pack.is_same_typevar_as(db, other_pack))
+                && prefix.len() == other.prefix_len()
+                && suffix.len() == other.suffix_len() =>
+            {
+                for (existing, new) in prefix
+                    .iter_mut()
+                    .zip(other.prefix_elements())
+                    .chain(suffix.iter_mut().zip(other.suffix_elements()))
+                {
+                    union_element(existing, new);
+                }
+                self
+            }
+
             _ => {
                 let minimum = match &self {
                     Self::Fixed(elements) => elements.len(),

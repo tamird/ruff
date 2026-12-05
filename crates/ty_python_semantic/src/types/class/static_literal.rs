@@ -233,7 +233,7 @@ impl<'db> StaticClassLiteral<'db> {
         self.header(db).has_explicit_bases
     }
 
-    fn has_explicit_metaclass(self, db: &'db dyn Db) -> bool {
+    pub(crate) fn has_explicit_metaclass(self, db: &'db dyn Db) -> bool {
         self.header(db).has_explicit_metaclass
     }
 
@@ -1588,9 +1588,7 @@ impl<'db> StaticClassLiteral<'db> {
                     let specialization = generic_context.default_specialization(db, self.known(db));
                     // An inherited method's `Self` bound can still contain this class's type
                     // variables, so the default arguments must also specialize that bound.
-                    member.map_type(|ty| {
-                        ty.apply_optional_owner_specialization_to_member(db, Some(specialization))
-                    })
+                    member.map_type(|ty| ty.apply_optional_specialization(db, Some(specialization)))
                 }
             }
         } else {
@@ -1714,6 +1712,25 @@ impl<'db> StaticClassLiteral<'db> {
         specialization: Option<Specialization<'db>>,
         name: &str,
     ) -> Member<'db> {
+        self.own_class_member_with_policy(
+            db,
+            env,
+            inherited_generic_context,
+            specialization,
+            name,
+            MemberLookupPolicy::default(),
+        )
+    }
+
+    pub(super) fn own_class_member_with_policy(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        inherited_generic_context: Option<GenericContext<'db>>,
+        specialization: Option<Specialization<'db>>,
+        name: &str,
+        policy: MemberLookupPolicy,
+    ) -> Member<'db> {
         fn into_dunder_paramspec_callable<'d>(
             db: &'d dyn Db,
             env: &ProgramEnvironment<'d>,
@@ -1818,6 +1835,15 @@ impl<'db> StaticClassLiteral<'db> {
             }
         });
 
+        // A typing-only hash declaration does not prevent a runtime equality method
+        // from creating `__hash__ = None` when the class has no other runtime hash.
+        let member = if name == "__hash__" && policy.contains(MemberLookupPolicy::RUNTIME_ATTRIBUTE)
+        {
+            ClassType::NonGeneric(self.into()).runtime_member(db, env, name, member)
+        } else {
+            member
+        };
+
         if namespace.may_have_slot_descriptors && self.has_own_slot_descriptor(db, name) {
             return Member::definitely_declared(self.own_slot_descriptor(
                 db,
@@ -1840,7 +1866,7 @@ impl<'db> StaticClassLiteral<'db> {
             ) {
                 return Member::definitely_declared(synthesized_member);
             }
-            if let Some(hash) = self.implicit_hash(db, env, name) {
+            if let Some(hash) = self.implicit_hash(db, env, name, policy) {
                 return Member { inner: hash };
             }
             // The symbol was not found in the class scope. It might still be implicitly defined in `@classmethod`s.
@@ -1851,13 +1877,21 @@ impl<'db> StaticClassLiteral<'db> {
         // If both methods are conditional, we cannot tell whether they are defined together.
         if name == "__hash__"
             && !member.inner.place.is_definitely_bound()
-            && let Some(hash) = self.own_synthesized_member(
-                db,
-                env,
-                specialization,
-                inherited_generic_context,
-                name,
-            )
+            && let Some(hash) = self
+                .own_generated_member(
+                    db,
+                    env,
+                    specialization,
+                    inherited_generic_context,
+                    name,
+                    || code_generator,
+                )
+                .or_else(|| {
+                    self.implicit_hash(db, env, name, policy)?
+                        .into_lookup_result(db, env)
+                        .ok()
+                        .map(|member| member.inner_type())
+                })
         {
             return Member {
                 inner: member
@@ -1913,6 +1947,7 @@ impl<'db> StaticClassLiteral<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         name: &str,
+        policy: MemberLookupPolicy,
     ) -> Option<PlaceAndQualifiers<'db>> {
         if name != "__hash__" {
             return None;
@@ -1923,7 +1958,18 @@ impl<'db> StaticClassLiteral<'db> {
             return None;
         }
         let bindings = use_def_map(db, scope).end_of_scope_symbol_bindings(eq);
-        let Place::Defined(eq) = place_from_bindings(db, env, bindings).place else {
+        let eq = place_from_bindings(db, env, bindings).place;
+        let eq = if policy.contains(MemberLookupPolicy::RUNTIME_ATTRIBUTE) {
+            // A typing-only equality declaration can describe an operation without adding
+            // the runtime `__hash__ = None` attribute created by a Python equality method.
+            ClassType::NonGeneric(self.into())
+                .runtime_member(db, env, "__eq__", Member { inner: eq.into() })
+                .inner
+                .place
+        } else {
+            eq
+        };
+        let Place::Defined(eq) = eq else {
             return None;
         };
         Some(Type::with_definedness(
@@ -1972,7 +2018,7 @@ impl<'db> StaticClassLiteral<'db> {
             code_generator,
         )
         .or_else(|| {
-            self.implicit_hash(db, env, name)?
+            self.implicit_hash(db, env, name, MemberLookupPolicy::default())?
                 .into_lookup_result(db, env)
                 .ok()
                 .map(|member| member.inner_type())
@@ -3121,7 +3167,7 @@ impl<'db> StaticClassLiteral<'db> {
                 // Annotation-only declarations in stubs also act as bindings for attribute
                 // lookup, but they do not supply field defaults.
                 let mut default_ty = if field_policy == CodeGeneratorKind::TypedDict
-                    || (self.file(db).is_stub(db)
+                    || (self.program_file(db).is_stub(db)
                         && !first_declaration.is_some_and(|definition| {
                             matches!(
                                 definition.kind(db),
@@ -3460,7 +3506,7 @@ impl<'db> StaticClassLiteral<'db> {
                     // Stub assignments to slots describe instance storage, not runtime class
                     // attributes.
                     let has_binding = !(inferred.is_undefined()
-                        || self.file(db).is_stub(db) && self.has_instance_slot(db, name));
+                        || self.program_file(db).is_stub(db) && self.has_instance_slot(db, name));
 
                     let union_with_implicit = |implicit: DefinedPlace<'db>| Member {
                         inner: Place::Defined(DefinedPlace {

@@ -17,9 +17,8 @@ use crate::{
         ApplySpecialization, ApplyTypeMappingVisitor, ClassLiteral, CycleDetector, DynamicType,
         GenericAlias, GenericContext, InstanceProjection, IntersectionType, KnownClass,
         KnownInstanceType, MaterializationKind, Parameter, Parameters, RecursiveType, Signature,
-        Specialization, Type, TypeAliasType, TypeContext, TypeMapping, TypeVarVariance,
-        UnionBuilder, UnionType, any_over_type, any_over_type_including_alias_arguments,
-        binding_type,
+        Type, TypeAliasType, TypeContext, TypeMapping, TypeVarVariance, UnionBuilder, UnionType,
+        any_over_type, any_over_type_including_alias_arguments, binding_type,
         cyclic::TypeIdentity,
         definition_expression_type,
         generics::{enclosing_binding_contexts, walk_specialization_types},
@@ -149,6 +148,18 @@ impl<'db> Type<'db> {
         any_over_type_including_alias_arguments(db, env, self, |ty| {
             matches!(ty, Type::Dynamic(DynamicType::UnspecializedTypeVar))
         })
+    }
+
+    /// Whether inference placeholders or potentially growing aliases prevent a finite proof.
+    ///
+    /// Expand aliases to find hidden contextual or divergent placeholders. Exact recursive
+    /// revisits add no information; stable Any and Unknown remain eligible.
+    pub(crate) fn has_indeterminate_inference(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> bool {
+        visitor::has_indeterminate_inference(db, env, self)
     }
 
     pub(crate) fn has_provisional_marker(
@@ -906,7 +917,7 @@ impl TypeVarNonce {
         self.0
     }
 
-    fn increment(self) -> Self {
+    pub(super) fn increment(self) -> Self {
         Self(
             self.0
                 .checked_add(1)
@@ -1096,6 +1107,9 @@ pub(super) fn freshening_delta<'db>(
 pub struct BoundTypeVarInstance<'db> {
     #[returns(copy)]
     pub typevar: TypeVarInstance<'db>,
+    /// The declaration before specialization, materialization, or transposition of its domain.
+    #[returns(copy)]
+    original: TypeVarInstance<'db>,
     // This duplicates the source-level identity accessible through `typevar`, but keeps
     // `identity()` to a single interned-field read. Storing only the occurrence-specific fields
     // and reconstructing the full identity regresses hot-path project benchmarks.
@@ -1107,6 +1121,18 @@ pub struct BoundTypeVarInstance<'db> {
 impl get_size2::GetSize for BoundTypeVarInstance<'_> {}
 
 impl<'db> BoundTypeVarInstance<'db> {
+    pub(super) fn freshness(self, db: &'db dyn Db) -> TypeVarNonce {
+        self.identity(db).freshness
+    }
+
+    fn canonical_domain_key(
+        db: &'db dyn Db,
+        typevar: TypeVarInstance<'db>,
+        domain: Option<TypeVarBoundOrConstraintsEvaluation<'db>>,
+    ) -> TypeVarInstance<'db> {
+        TypeVarInstance::new(db, typevar.identity(db), domain, None, None)
+    }
+
     pub(crate) fn new(
         db: &'db dyn Db,
         typevar: TypeVarInstance<'db>,
@@ -1117,10 +1143,13 @@ impl<'db> BoundTypeVarInstance<'db> {
         let identity = BoundTypeVarIdentity {
             identity: typevar.identity(db),
             origin: BindingOrigin::Original(binding_context),
-            paramspec_attr,
+            paramspec_projection: paramspec_attr.map(ParamSpecProjection::Attribute),
             freshness,
+            canonical_domain: typevar.is_self(db).then(|| {
+                Self::canonical_domain_key(db, typevar, typevar._bound_or_constraints(db))
+            }),
         };
-        Self::new_internal(db, typevar, identity)
+        Self::new_internal(db, typevar, typevar, identity)
     }
 
     pub(super) fn binding_context(self, db: &'db dyn Db) -> BindingContext<'db> {
@@ -1128,7 +1157,10 @@ impl<'db> BoundTypeVarInstance<'db> {
     }
 
     pub(super) fn paramspec_attr(self, db: &'db dyn Db) -> Option<ParamSpecAttrKind> {
-        self.identity(db).paramspec_attr
+        match self.identity(db).paramspec_projection {
+            Some(ParamSpecProjection::Attribute(attr)) => Some(attr),
+            Some(ParamSpecProjection::Keyword(_)) | None => None,
+        }
     }
 
     pub(super) fn is_fresh(self, db: &'db dyn Db) -> bool {
@@ -1142,11 +1174,22 @@ impl<'db> BoundTypeVarInstance<'db> {
             identity: typevar.identity(db),
             ..self.identity(db)
         };
-        Self::new_internal(db, typevar, identity)
+        Self::new_internal(db, typevar, self.original(db), identity)
     }
 
     pub(crate) fn with_name_suffix(self, db: &'db dyn Db, suffix: &str) -> Self {
-        self.with_typevar(db, self.typevar(db).with_name_suffix(db, suffix))
+        let typevar = self.typevar(db).with_name_suffix(db, suffix);
+        let mut identity = self.identity(db);
+        identity.identity = typevar.identity(db);
+        identity.canonical_domain = identity
+            .canonical_domain
+            .map(|domain| domain.with_name_suffix(db, suffix));
+        Self::new_internal(
+            db,
+            typevar,
+            self.original(db).with_name_suffix(db, suffix),
+            identity,
+        )
     }
 
     /// Get the identity of this bound typevar occurrence.
@@ -1180,7 +1223,7 @@ impl<'db> BoundTypeVarInstance<'db> {
     pub(crate) fn domain(self, db: &'db dyn Db) -> TypeVarDomain {
         let identity = self.identity(db);
         let kind = identity.kind(db);
-        if kind.is_paramspec() && identity.paramspec_attr.is_none() {
+        if kind.is_paramspec() && identity.paramspec_projection.is_none() {
             TypeVarDomain::ParameterSignature
         } else if kind.is_typevartuple() {
             TypeVarDomain::TypeTuple
@@ -1248,6 +1291,50 @@ impl<'db> BoundTypeVarInstance<'db> {
     /// It's the caller's responsibility to ensure that this method is only called on a `ParamSpec`
     /// type variable.
     pub(crate) fn with_paramspec_attr(self, db: &'db dyn Db, kind: ParamSpecAttrKind) -> Self {
+        self.with_paramspec_projection(db, ParamSpecProjection::Attribute(kind))
+    }
+
+    /// The accepted keyword parameters of a callable parameter specification. This is not
+    /// `P.kwargs`: that runtime dictionary can omit a parameter supplied positionally.
+    pub(crate) fn keyword_parameters(self, db: &'db dyn Db) -> Self {
+        self.with_keyword_projection(db, KeywordProjection::Parameters)
+    }
+
+    pub(crate) fn is_keyword_parameters(self, db: &'db dyn Db) -> bool {
+        self.keyword_projection(db) == Some(KeywordProjection::Parameters)
+    }
+
+    /// The dictionary received by a function that captures an entire keyword-call surface.
+    pub(crate) fn captured_keyword_arguments(self, db: &'db dyn Db) -> Self {
+        self.with_keyword_projection(db, KeywordProjection::Arguments)
+    }
+
+    pub(crate) fn is_captured_keyword_arguments(self, db: &'db dyn Db) -> bool {
+        self.keyword_projection(db) == Some(KeywordProjection::Arguments)
+    }
+
+    /// A parameter-specification component representing a runtime keyword dictionary.
+    pub(super) fn is_keyword_argument_component(self, db: &'db dyn Db) -> bool {
+        self.paramspec_attr(db) == Some(ParamSpecAttrKind::Kwargs)
+            || self.is_captured_keyword_arguments(db)
+    }
+
+    pub(super) fn with_keyword_projection(
+        self,
+        db: &'db dyn Db,
+        projection: KeywordProjection,
+    ) -> Self {
+        self.with_paramspec_projection(db, ParamSpecProjection::Keyword(projection))
+    }
+
+    pub(super) fn keyword_projection(self, db: &'db dyn Db) -> Option<KeywordProjection> {
+        match self.identity(db).paramspec_projection {
+            Some(ParamSpecProjection::Keyword(projection)) => Some(projection),
+            _ => None,
+        }
+    }
+
+    fn with_paramspec_projection(self, db: &'db dyn Db, projection: ParamSpecProjection) -> Self {
         debug_assert!(
             self.is_paramspec(db),
             "Expected a ParamSpec, got {:?}",
@@ -1255,15 +1342,24 @@ impl<'db> BoundTypeVarInstance<'db> {
         );
 
         let env = ProgramEnvironment::from_program(self.binding_context(db).program(db));
-        let upper_bound = TypeVarBoundOrConstraints::UpperBound(match kind {
-            ParamSpecAttrKind::Args => Type::homogeneous_tuple(db, &env, Type::object()),
-            ParamSpecAttrKind::Kwargs => KnownClass::Dict
+        let upper_bound = TypeVarBoundOrConstraints::UpperBound(match projection {
+            ParamSpecProjection::Attribute(ParamSpecAttrKind::Args) => {
+                Type::homogeneous_tuple(db, &env, Type::object())
+            }
+            ParamSpecProjection::Attribute(ParamSpecAttrKind::Kwargs)
+            | ParamSpecProjection::Keyword(KeywordProjection::Arguments) => KnownClass::Dict
                 .to_specialized_instance(
                     db,
                     &env,
                     &[KnownClass::Str.to_instance(db, &env), Type::any()],
                 )
                 .top_materialization(db, &env),
+            ParamSpecProjection::Keyword(KeywordProjection::Parameters) => KnownClass::Mapping
+                .to_specialized_instance(
+                    db,
+                    &env,
+                    &[KnownClass::Str.to_instance(db, &env), Type::object()],
+                ),
         });
 
         let typevar = self.typevar(db);
@@ -1272,22 +1368,21 @@ impl<'db> BoundTypeVarInstance<'db> {
             typevar.identity(db),
             Some(TypeVarBoundOrConstraintsEvaluation::Eager(upper_bound)),
             typevar.explicit_variance(db),
-            None, // `P.args` and `P.kwargs` cannot have defaults even though `P` can
+            None, // ParamSpec projections have no defaults of their own.
         );
 
         let mut identity = self.identity(db);
-        identity.paramspec_attr = Some(kind);
-        Self::new_internal(db, typevar, identity)
+        identity.paramspec_projection = Some(projection);
+        Self::new_internal(db, typevar, typevar, identity)
     }
 
-    /// Returns a new bound typevar instance without any `ParamSpec` attribute set.
+    /// Returns the parameter specification underlying this occurrence.
     ///
-    /// This method will also remove any upper bound that was set by `with_paramspec_attr`. This
-    /// means that the returned typevar will have no upper bound or constraints.
+    /// This removes the projection's upper bound.
     ///
     /// It's the caller's responsibility to ensure that this method is only called on a `ParamSpec`
     /// type variable.
-    pub(crate) fn without_paramspec_attr(self, db: &'db dyn Db) -> Self {
+    pub(crate) fn paramspec_base(self, db: &'db dyn Db) -> Self {
         debug_assert!(
             self.is_paramspec(db),
             "Expected a ParamSpec, got {:?}",
@@ -1295,17 +1390,14 @@ impl<'db> BoundTypeVarInstance<'db> {
         );
 
         let typevar = self.typevar(db);
-        Self::new_internal(
+        let typevar = TypeVarInstance::new(
             db,
-            TypeVarInstance::new(
-                db,
-                typevar.identity(db),
-                None, // Remove the upper bound set by `with_paramspec_attr`
-                typevar.explicit_variance(db),
-                None, // `P.args` and `P.kwargs` cannot have defaults even though `P` can
-            ),
-            self.identity(db).binder(),
-        )
+            typevar.identity(db),
+            None,
+            typevar.explicit_variance(db),
+            None, // `P.args` and `P.kwargs` cannot have defaults even though `P` can
+        );
+        Self::new_internal(db, typevar, typevar, self.identity(db).binder())
     }
 
     /// Returns whether two bound typevars represent the same occurrence, regardless of e.g.
@@ -1370,17 +1462,17 @@ impl<'db> BoundTypeVarInstance<'db> {
         Self::new(db, typevar, binding_context, None, TypeVarNonce::NONE)
     }
 
-    /// Applies a specialization to this occurrence's declared upper bound or constraints, if any.
-    fn apply_specialization_to_bound_or_constraints(
-        self,
-        db: &'db dyn Db,
-        specialization: Specialization<'db>,
-        env: &ProgramEnvironment<'db>,
-    ) -> Self {
-        let mapping =
-            TypeMapping::ApplySpecialization(ApplySpecialization::specialization(specialization));
-        let visitor = ApplyTypeMappingVisitor::new(env);
-        self.apply_type_mapping_to_bound_or_constraints(db, &mapping, &visitor)
+    /// Whether a specialization may affect a represented bound without forcing a lazy bound.
+    pub(super) fn specialization_may_change_domain(self, db: &'db dyn Db) -> bool {
+        self.identity(db).canonical_domain.is_some()
+            || [self.typevar(db), self.original(db)]
+                .into_iter()
+                .any(|typevar| {
+                    matches!(
+                        typevar._bound_or_constraints(db),
+                        Some(TypeVarBoundOrConstraintsEvaluation::Eager(_))
+                    )
+                })
     }
 
     fn apply_type_mapping_to_bound_or_constraints(
@@ -1392,6 +1484,63 @@ impl<'db> BoundTypeVarInstance<'db> {
         self.map_bound_or_constraints(db, |original| {
             original.map(|original| original.apply_type_mapping_impl(db, type_mapping, visitor))
         })
+    }
+
+    /// Maps a binder's domain and updates its identity to represent the new specialization.
+    ///
+    /// The current bound may be a materialized or transposed view of the declared domain. Map
+    /// that view independently, and derive the new identity from the canonical domain stored in
+    /// the existing identity. The mapping must respect the scope of variables in the domain.
+    fn map_domain(
+        self,
+        db: &'db dyn Db,
+        view: Self,
+        type_mapping: &TypeMapping<'_, 'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> Self {
+        let mapped = view.apply_type_mapping_to_bound_or_constraints(db, type_mapping, visitor);
+        self.update_domain_after_mapping(db, mapped, type_mapping, visitor)
+    }
+
+    fn update_domain_after_mapping(
+        self,
+        db: &'db dyn Db,
+        mapped: Self,
+        type_mapping: &TypeMapping<'_, 'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> Self {
+        if matches!(type_mapping, TypeMapping::Materialize(_)) {
+            return mapped;
+        }
+        let mut identity = mapped.identity(db);
+        let original = self.original(db);
+        let canonical = self.identity(db).canonical_domain.unwrap_or(original);
+        let previous = canonical.bound_or_constraints(db, visitor.env);
+        // A specialization can materialize the types it substitutes. Only the visible view uses
+        // that materialization; the identity tracks the specialization before materialization.
+        let canonical_mapping = match type_mapping {
+            TypeMapping::ApplySpecializationWithMaterialization { specialization, .. } => {
+                TypeMapping::ApplySpecialization(*specialization)
+            }
+            _ => type_mapping.clone(),
+        };
+        let current =
+            previous.map(|domain| domain.apply_type_mapping_impl(db, &canonical_mapping, visitor));
+        if current != previous {
+            identity.canonical_domain = if current == original.bound_or_constraints(db, visitor.env)
+            {
+                original.is_self(db).then(|| {
+                    Self::canonical_domain_key(db, original, original._bound_or_constraints(db))
+                })
+            } else {
+                Some(Self::canonical_domain_key(
+                    db,
+                    original,
+                    current.map(TypeVarBoundOrConstraintsEvaluation::Eager),
+                ))
+            };
+        }
+        Self::new_internal(db, mapped.typevar(db), original, identity)
     }
 
     /// Returns an identical type variable with its `TypeVarBoundOrConstraints` mapped by the
@@ -1457,89 +1606,97 @@ impl<'db> BoundTypeVarInstance<'db> {
     ) -> Type<'db> {
         let mapped_specialization_type =
             |specialization: &ApplySpecialization<'a, 'db>| -> Option<Type<'db>> {
+                if self.identity(db).paramspec_projection.is_some()
+                    && let Some(ty) = specialization.get(db, self)
+                {
+                    return Some(ty);
+                }
                 let typevar = if self.is_paramspec(db) {
-                    self.without_paramspec_attr(db)
+                    self.paramspec_base(db)
                 } else {
                     self
                 };
-                specialization.get(db, typevar).map(|ty| {
-                    if let Some(attr) = self.paramspec_attr(db)
+                specialization.get(db, typevar).and_then(|ty| {
+                    if let Some(projection) = self.keyword_projection(db) {
+                        return ty.keyword_projection(db, visitor.env, projection);
+                    }
+                    if let Some(projection) = self.identity(db).paramspec_projection
                         && let Type::TypeVar(typevar) = ty
                         && typevar.is_paramspec(db)
                     {
-                        return Type::TypeVar(typevar.with_paramspec_attr(db, attr));
+                        return Some(Type::TypeVar(
+                            typevar.with_paramspec_projection(db, projection),
+                        ));
                     }
-                    ty
+                    Some(ty)
                 })
             };
 
-        let possibly_apply_to_self = |specialization: &ApplySpecialization<'a, 'db>| {
-            if self.typevar(db).is_self(db)
-                && specialization.specialize_self_domain()
-                && let Some(specialization) = specialization.as_specialization(db)
+        let apply_retained_domain = |specialization: &ApplySpecialization<'a, 'db>,
+                                     mapped: Type<'db>| {
+            if let Type::TypeVar(view) = mapped
+                && view.is_same_typevar_as(db, self)
+                && specialization.specializes_typevar_domains()
+                && (self.specialization_may_change_domain(db)
+                    || view.specialization_may_change_domain(db))
             {
-                // Bound specialization always starts a separate traversal using only the
-                // enclosing environment, so its result is independent of the mapping mode.
-                if let Some(cached) = visitor.specialized_self.get()
-                    && cached.original == self
-                    && cached.specialization == specialization
-                {
-                    return Type::TypeVar(cached.result);
-                }
-                let result = self.apply_specialization_to_bound_or_constraints(
-                    db,
-                    specialization,
-                    visitor.env,
-                );
-                visitor.specialized_self.set(Some(super::SpecializedSelf {
-                    original: self,
-                    specialization,
-                    result,
-                }));
-                Type::TypeVar(result)
+                let mapping = TypeMapping::ApplySpecialization(*specialization);
+                Type::TypeVar(self.map_domain(db, view, &mapping, visitor))
             } else {
-                Type::TypeVar(self)
+                mapped
             }
         };
 
         match type_mapping {
             TypeMapping::ApplySpecialization(specialization) => {
-                mapped_specialization_type(specialization)
-                    .unwrap_or_else(|| possibly_apply_to_self(specialization))
+                let mapped =
+                    mapped_specialization_type(specialization).unwrap_or(Type::TypeVar(self));
+                apply_retained_domain(specialization, mapped)
             }
             TypeMapping::ApplySpecializationWithMaterialization {
                 specialization,
                 materialization_kind,
-            } => mapped_specialization_type(specialization)
-                .map(|mapped| {
-                    // Only materialize if the specialization actually substituted this
-                    // typevar with a different type. A typevar that maps back to itself
-                    // hasn't been substituted and should not be materialized.
-                    if mapped == Type::TypeVar(self) {
-                        mapped
-                    } else {
-                        let env = visitor.env;
-                        // Materialization uses a different mapping mode. Reuse of the outer
-                        // visitor can incorrectly hit a cache entry from specialization.
-                        let materialization_visitor = visitor.for_new_materialization_root();
-                        let materialized =
-                            mapped.materialize(db, *materialization_kind, &materialization_visitor);
-
-                        if *materialization_kind == MaterializationKind::Top
-                            && !materialization_visitor.is_equivalent_to_materialization(
-                                db,
-                                mapped,
-                                materialized,
-                            )
-                            && let Some(upper_bound) = self.top_materialized_upper_bound(db)
-                        {
-                            IntersectionType::from_two_elements(db, env, materialized, upper_bound)
+            } => {
+                let mapped = mapped_specialization_type(specialization)
+                    .map(|mapped| {
+                        // Only materialize if the specialization actually substituted this
+                        // typevar with a different type. A typevar that maps back to itself
+                        // hasn't been substituted and should not be materialized.
+                        if mapped == Type::TypeVar(self) {
+                            mapped
                         } else {
-                            materialized
+                            let env = visitor.env;
+                            // Materialization uses a different mapping mode. Reuse of the outer
+                            // visitor can incorrectly hit a cache entry from specialization.
+                            let materialization_visitor = visitor.for_new_materialization_root();
+                            let materialized = mapped.materialize(
+                                db,
+                                *materialization_kind,
+                                &materialization_visitor,
+                            );
+
+                            if *materialization_kind == MaterializationKind::Top
+                                && !materialization_visitor.is_equivalent_to_materialization(
+                                    db,
+                                    mapped,
+                                    materialized,
+                                )
+                                && let Some(upper_bound) = self.top_materialized_upper_bound(db)
+                            {
+                                IntersectionType::from_two_elements(
+                                    db,
+                                    env,
+                                    materialized,
+                                    upper_bound,
+                                )
+                            } else {
+                                materialized
+                            }
                         }
-                    }
-                })
-                .unwrap_or_else(|| possibly_apply_to_self(specialization)),
+                    })
+                    .unwrap_or(Type::TypeVar(self));
+                apply_retained_domain(specialization, mapped)
+            }
             TypeMapping::BindSelf(binding) => {
                 if binding.should_bind(db, self) {
                     binding.self_type()
@@ -1572,7 +1729,13 @@ impl<'db> BoundTypeVarInstance<'db> {
                 }
                 // Bounds and defaults can mention this context's typevars even when the
                 // typevar itself belongs to another context.
-                Type::TypeVar(self.freshen_with_mapping(db, identity, type_mapping, visitor))
+                let freshened = self.freshen_with_mapping(db, identity, type_mapping, visitor);
+                Type::TypeVar(self.update_domain_after_mapping(
+                    db,
+                    freshened,
+                    type_mapping,
+                    visitor,
+                ))
             }),
             TypeMapping::Promote(..)
             | TypeMapping::ReplaceParameterDefaults
@@ -1705,7 +1868,7 @@ impl<'db> BoundTypeVarInstance<'db> {
                 )
             };
 
-        Self::new_internal(db, typevar, identity)
+        Self::new_internal(db, typevar, self.original(db), identity)
     }
 
     pub(super) fn to_instance(
@@ -1947,6 +2110,28 @@ pub(crate) enum ParamSpecAttrKind {
     Kwargs,
 }
 
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq, get_size2::GetSize)]
+pub(super) enum ParamSpecProjection {
+    Attribute(ParamSpecAttrKind),
+    Keyword(KeywordProjection),
+}
+
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq, get_size2::GetSize)]
+pub(super) enum KeywordProjection {
+    Arguments,
+    Parameters,
+}
+
+impl std::fmt::Display for ParamSpecProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Attribute(attribute) => write!(f, ".{attribute}"),
+            Self::Keyword(KeywordProjection::Arguments) => f.write_str("[captured keywords]"),
+            Self::Keyword(KeywordProjection::Parameters) => f.write_str("[keyword parameters]"),
+        }
+    }
+}
+
 impl ParamSpecAttrKind {
     /// Returns the component represented by a `ParamSpec` attribute name.
     pub(crate) fn from_name(name: &str) -> Option<Self> {
@@ -1974,14 +2159,17 @@ impl std::fmt::Display for ParamSpecAttrKind {
 /// A captured binder also records the receiving `ParamSpec`, so deriving the same capture
 /// again reproduces the same identity. Materializing its bounds or constraints preserves
 /// that identity.
+/// The canonical domain distinguishes bindings whose bounds specialize differently.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub struct BoundTypeVarIdentity<'db> {
     pub(crate) identity: TypeVarIdentity<'db>,
     origin: BindingOrigin<'db>,
-    /// If [`Some`], this indicates that this type variable is the `args` or `kwargs` component
-    /// of a `ParamSpec` i.e., `P.args` or `P.kwargs`.
-    pub(super) paramspec_attr: Option<ParamSpecAttrKind>,
+    pub(super) paramspec_projection: Option<ParamSpecProjection>,
+    /// The freshness nonce for this bound typevar occurrence; `0` is the source-level occurrence.
     freshness: TypeVarNonce,
+    /// The specialized domain before identity-preserving transformations such as materialization
+    /// and transposition. `Self` also records its original domain to distinguish synthetic binders.
+    canonical_domain: Option<TypeVarInstance<'db>>,
 }
 
 impl<'db> BoundTypeVarIdentity<'db> {
@@ -2011,6 +2199,7 @@ impl<'db> BoundTypeVarIdentity<'db> {
 
     fn binder_without_offset(mut self) -> Self {
         self.freshness = TypeVarNonce::NONE;
+        self.canonical_domain = None;
         self.binder()
     }
 
@@ -2018,10 +2207,19 @@ impl<'db> BoundTypeVarIdentity<'db> {
         self.identity.kind(db)
     }
 
+    pub(crate) fn is_paramspec(self, db: &'db dyn Db) -> bool {
+        self.kind(db).is_paramspec()
+    }
+
+    pub(crate) fn paramspec_base(self, db: &'db dyn Db) -> Self {
+        debug_assert!(self.is_paramspec(db));
+        self.binder()
+    }
+
     /// The identity of the binder, shared by a `ParamSpec` and its `args` and `kwargs`.
     /// Fresh occurrences of the same declaration keep distinct binder identities.
     pub(super) fn binder(mut self) -> Self {
-        self.paramspec_attr = None;
+        self.paramspec_projection = None;
         self
     }
 }
@@ -2131,7 +2329,7 @@ impl<'db> Type<'db> {
                 // projections also depend on P itself.
                 let unprojected = variable
                     .paramspec_attr(db)
-                    .map(|_| variable.without_paramspec_attr(db));
+                    .map(|_| variable.paramspec_base(db));
                 (
                     TypeVarSet::from_typevars(db, std::iter::once(variable).chain(unprojected)),
                     false,
@@ -2649,6 +2847,7 @@ mod tests {
     use ruff_db::testing::assert_function_query_was_not_run_by_name;
 
     use crate::db::tests::setup_db;
+    use crate::types::generics::AliasPolicy;
 
     fn bound_typevar<'db>(
         db: &'db dyn Db,
@@ -2673,6 +2872,640 @@ mod tests {
             None,
             freshness,
         )
+    }
+
+    fn map_self<'db>(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        typevar: BoundTypeVarInstance<'db>,
+        type_mapping: &TypeMapping<'_, 'db>,
+    ) -> BoundTypeVarInstance<'db> {
+        typevar.map_domain(
+            db,
+            typevar,
+            type_mapping,
+            &ApplyTypeMappingVisitor::new(env),
+        )
+    }
+
+    fn specialization_mapping<'db>(
+        db: &'db dyn Db,
+        context: GenericContext<'db>,
+        ty: Type<'db>,
+    ) -> TypeMapping<'db, 'db> {
+        TypeMapping::ApplySpecialization(ApplySpecialization::specialization(
+            context.specialize(db, vec![ty]),
+        ))
+    }
+
+    fn specialize_typevar<'db>(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        typevar: BoundTypeVarInstance<'db>,
+        context: GenericContext<'db>,
+        ty: Type<'db>,
+    ) -> BoundTypeVarInstance<'db> {
+        typevar
+            .apply_type_mapping_impl(
+                db,
+                &specialization_mapping(db, context, ty),
+                &ApplyTypeMappingVisitor::new(env),
+            )
+            .as_typevar()
+            .expect("the retained typevar should remain a typevar")
+    }
+
+    #[test]
+    fn specialized_typevar_domains_distinguish_bindings() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let u = BoundTypeVarInstance::synthetic(
+            db,
+            &env,
+            Name::new_static("U"),
+            TypeVarVariance::Invariant,
+        );
+        let v = BoundTypeVarInstance::synthetic(
+            db,
+            &env,
+            Name::new_static("V"),
+            TypeVarVariance::Invariant,
+        );
+        let u_context = GenericContext::from_typevar_instances(db, &env, [u]);
+        let v_context = GenericContext::from_typevar_instances(db, &env, [v]);
+        let int = KnownClass::Int.to_instance(db, &env);
+        let str = KnownClass::Str.to_instance(db, &env);
+        let bounds = [
+            TypeVarBoundOrConstraints::UpperBound(KnownClass::List.to_specialized_instance(
+                db,
+                &env,
+                &[Type::TypeVar(u)],
+            )),
+            TypeVarBoundOrConstraints::Constraints(TypeVarConstraints::new(
+                db,
+                [Type::TypeVar(u), str].as_slice(),
+            )),
+        ];
+        for bound in bounds {
+            let t = bound_typevar(
+                db,
+                &env,
+                "T",
+                TypeVarKind::Pep695TypeVar,
+                Some(bound.into()),
+                TypeVarNonce::NONE,
+            );
+            let no_op = specialize_typevar(db, &env, t, u_context, Type::TypeVar(u));
+            assert_eq!(no_op.identity(db), t.identity(db));
+            let direct = specialize_typevar(db, &env, t, u_context, int);
+            assert_ne!(direct.identity(db), t.identity(db));
+            let through_v = specialize_typevar(db, &env, t, u_context, Type::TypeVar(v));
+            let staged = specialize_typevar(db, &env, through_v, v_context, int);
+            assert_eq!(staged.identity(db), direct.identity(db));
+            let restored = specialize_typevar(db, &env, through_v, v_context, Type::TypeVar(u));
+            assert_eq!(restored.identity(db), t.identity(db));
+        }
+    }
+
+    #[test]
+    fn freshening_updates_ordinary_typevar_domains() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let u = BoundTypeVarInstance::synthetic(
+            db,
+            &env,
+            Name::new_static("U"),
+            TypeVarVariance::Invariant,
+        );
+        let bound = KnownClass::List.to_specialized_instance(db, &env, &[Type::TypeVar(u)]);
+        let t = bound_typevar(
+            db,
+            &env,
+            "T",
+            TypeVarKind::Pep695TypeVar,
+            Some(TypeVarBoundOrConstraints::UpperBound(bound).into()),
+            TypeVarNonce::NONE,
+        );
+        let u_context = GenericContext::from_typevar_instances(db, &env, [u]);
+        let mapping = TypeMapping::FreshenBoundTypeVars {
+            generic_context: u_context,
+            freshening: TypeVarFreshening::Offset(1),
+        };
+        let visitor = ApplyTypeMappingVisitor::new(&env);
+        let fresh_u = u
+            .apply_type_mapping_impl(db, &mapping, &visitor)
+            .as_typevar()
+            .expect("freshening a typevar should return a typevar");
+        let mapped_t = t
+            .apply_type_mapping_impl(db, &mapping, &visitor)
+            .as_typevar()
+            .expect("freshening a typevar should return a typevar");
+        assert_ne!(mapped_t.identity(db), t.identity(db));
+        assert_eq!(
+            mapped_t.identity(db),
+            specialize_typevar(db, &env, t, u_context, Type::TypeVar(fresh_u)).identity(db)
+        );
+
+        let both_context = GenericContext::from_typevar_instances(db, &env, [t, u]);
+        let both_mapping = TypeMapping::FreshenBoundTypeVars {
+            generic_context: both_context,
+            freshening: TypeVarFreshening::Offset(1),
+        };
+        let fresh_t = t
+            .apply_type_mapping_impl(db, &both_mapping, &ApplyTypeMappingVisitor::new(&env))
+            .as_typevar()
+            .expect("freshening a typevar should return a typevar");
+        // A distinct nonce already separates this occurrence from the original binder.
+        assert_eq!(
+            freshening_delta(db, [Type::TypeVar(fresh_t)], both_context),
+            None
+        );
+        // When an original occurrence does collide, the new nonce must also avoid the
+        // existing fresh occurrence, whose domain changed along with its nonce.
+        let delta = freshening_delta(db, [Type::TypeVar(t), Type::TypeVar(fresh_t)], both_context);
+        assert_eq!(delta, Some(TypeVarNonce::FIRST.increment().value()));
+        let next_mapping = TypeMapping::FreshenBoundTypeVars {
+            generic_context: both_context,
+            freshening: TypeVarFreshening::Offset(delta.unwrap_or(1)),
+        };
+        let next_t = t
+            .apply_type_mapping_impl(db, &next_mapping, &ApplyTypeMappingVisitor::new(&env))
+            .as_typevar()
+            .expect("freshening a typevar should return a typevar");
+        assert_ne!(next_t.identity(db), fresh_t.identity(db));
+
+        let mapped_t_context = GenericContext::from_typevar_instances(db, &env, [mapped_t]);
+        let fresh_mapped_t = mapped_t
+            .apply_type_mapping_impl(
+                db,
+                &TypeMapping::FreshenBoundTypeVars {
+                    generic_context: mapped_t_context,
+                    freshening: TypeVarFreshening::Offset(1),
+                },
+                &ApplyTypeMappingVisitor::new(&env),
+            )
+            .as_typevar()
+            .expect("freshening a typevar should return a typevar");
+        assert_eq!(fresh_t.identity(db), fresh_mapped_t.identity(db));
+    }
+
+    #[test]
+    fn freshening_captured_typevars_preserves_lazy_domains() {
+        let mut db = setup_db();
+        db.clear_salsa_events();
+        let env = db.program_environment();
+        let u = BoundTypeVarInstance::synthetic(
+            &db,
+            &env,
+            Name::new_static("U"),
+            TypeVarVariance::Invariant,
+        );
+        let context = GenericContext::from_typevar_instances(&db, &env, [u]);
+        let mapping = TypeMapping::FreshenBoundTypeVars {
+            generic_context: context,
+            freshening: TypeVarFreshening::Offset(1),
+        };
+        for domain in [
+            TypeVarBoundOrConstraintsEvaluation::LazyUpperBound,
+            TypeVarBoundOrConstraintsEvaluation::LazyConstraints,
+        ] {
+            let captured = bound_typevar(
+                &db,
+                &env,
+                "T",
+                TypeVarKind::Pep695TypeVar,
+                Some(domain),
+                TypeVarNonce::NONE,
+            );
+            let freshened = captured.apply_type_mapping_impl(
+                &db,
+                &mapping,
+                &ApplyTypeMappingVisitor::new(&env),
+            );
+            assert_eq!(freshened, Type::TypeVar(captured));
+        }
+        let events = db.take_salsa_events();
+        assert_function_query_was_not_run_by_name(&db, "lazy_bound_unchecked", None, &events);
+        assert_function_query_was_not_run_by_name(&db, "lazy_constraints_unchecked", None, &events);
+    }
+
+    #[test]
+    fn specialized_typevar_preserves_its_materialized_and_transposed_views() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let u = BoundTypeVarInstance::synthetic(
+            db,
+            &env,
+            Name::new_static("U"),
+            TypeVarVariance::Invariant,
+        );
+        let context = GenericContext::from_typevar_instances(db, &env, [u]);
+        let int = KnownClass::Int.to_instance(db, &env);
+        let gradual_bound =
+            KnownClass::Dict.to_specialized_instance(db, &env, &[Type::TypeVar(u), Type::any()]);
+        let t = bound_typevar(
+            db,
+            &env,
+            "T",
+            TypeVarKind::Pep695TypeVar,
+            Some(TypeVarBoundOrConstraints::UpperBound(gradual_bound).into()),
+            TypeVarNonce::NONE,
+        );
+        let view = t.materialize_impl(
+            db,
+            MaterializationKind::Top,
+            &ApplyTypeMappingVisitor::new(&env),
+        );
+        assert_eq!(view.identity(db), t.identity(db));
+        assert_ne!(view.typevar(db), t.typevar(db));
+        let projected = specialize_typevar(db, &env, t, context, int);
+        let projected_view = specialize_typevar(db, &env, view, context, int);
+        assert_eq!(projected.identity(db), projected_view.identity(db));
+        assert_ne!(projected.typevar(db), projected_view.typevar(db));
+
+        let class_bound: Type<'_> = KnownClass::List
+            .to_specialized_class_type(db, &env, &[Type::TypeVar(u)])
+            .expect("list should accept one type argument")
+            .into();
+        let class_typevar = bound_typevar(
+            db,
+            &env,
+            "ClassT",
+            TypeVarKind::Pep695TypeVar,
+            Some(TypeVarBoundOrConstraints::UpperBound(class_bound).into()),
+            TypeVarNonce::NONE,
+        );
+        let transposed = class_typevar
+            .to_instance(db, &env)
+            .map(InstanceProjection::into_inner)
+            .expect("a class bound should have an instance projection");
+        let specialized_then_transposed = specialize_typevar(db, &env, class_typevar, context, int)
+            .to_instance(db, &env)
+            .map(InstanceProjection::into_inner)
+            .expect("a specialized class bound should have an instance projection");
+        let transposed_then_specialized = specialize_typevar(db, &env, transposed, context, int);
+        assert_eq!(
+            specialized_then_transposed.identity(db),
+            transposed_then_specialized.identity(db)
+        );
+        assert_eq!(
+            specialized_then_transposed
+                .typevar(db)
+                .bound_or_constraints(db, &env),
+            transposed_then_specialized
+                .typevar(db)
+                .bound_or_constraints(db, &env)
+        );
+    }
+
+    #[test]
+    fn specialization_updates_the_domain_of_a_retained_bound_view() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let u = BoundTypeVarInstance::synthetic(
+            db,
+            &env,
+            Name::new_static("U"),
+            TypeVarVariance::Invariant,
+        );
+        let original_bound =
+            KnownClass::List.to_specialized_instance(db, &env, &[Type::TypeVar(u)]);
+        let view_bound = KnownClass::Set.to_specialized_instance(db, &env, &[Type::TypeVar(u)]);
+        let t = bound_typevar(
+            db,
+            &env,
+            "T",
+            TypeVarKind::Pep695TypeVar,
+            Some(TypeVarBoundOrConstraints::UpperBound(original_bound).into()),
+            TypeVarNonce::NONE,
+        );
+        let view = t.map_bound_or_constraints(db, |_| {
+            Some(TypeVarBoundOrConstraints::UpperBound(view_bound))
+        });
+        assert_eq!(view.identity(db), t.identity(db));
+        let int = KnownClass::Int.to_instance(db, &env);
+        let context = GenericContext::from_typevar_instances(db, &env, [t, u]);
+        let mapping = TypeMapping::ApplySpecialization(ApplySpecialization::specialization(
+            context.specialize(db, vec![Type::TypeVar(view), int]),
+        ));
+        let result = t
+            .apply_type_mapping_impl(db, &mapping, &ApplyTypeMappingVisitor::new(&env))
+            .as_typevar()
+            .expect("the retained typevar should remain a typevar");
+        let u_context = GenericContext::from_typevar_instances(db, &env, [u]);
+        let expected = specialize_typevar(db, &env, t, u_context, int);
+        assert_eq!(result.identity(db), expected.identity(db));
+        assert_eq!(
+            result.typevar(db).bound_or_constraints(db, &env),
+            Some(TypeVarBoundOrConstraints::UpperBound(
+                KnownClass::Set.to_specialized_instance(db, &env, &[int])
+            )),
+        );
+    }
+
+    #[test]
+    fn specialization_with_materialization_updates_a_retained_bound_view() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let u = BoundTypeVarInstance::synthetic(
+            db,
+            &env,
+            Name::new_static("U"),
+            TypeVarVariance::Invariant,
+        );
+        let bound =
+            KnownClass::Dict.to_specialized_instance(db, &env, &[Type::TypeVar(u), Type::any()]);
+        let t = bound_typevar(
+            db,
+            &env,
+            "T",
+            TypeVarKind::Pep695TypeVar,
+            Some(TypeVarBoundOrConstraints::UpperBound(bound).into()),
+            TypeVarNonce::NONE,
+        );
+        let view = t.materialize_impl(
+            db,
+            MaterializationKind::Top,
+            &ApplyTypeMappingVisitor::new(&env),
+        );
+        assert_ne!(view, t);
+        assert_eq!(view.identity(db), t.identity(db));
+
+        let int = KnownClass::Int.to_instance(db, &env);
+        let context = GenericContext::from_typevar_instances(db, &env, [t, u]);
+        let mapping = TypeMapping::ApplySpecializationWithMaterialization {
+            specialization: ApplySpecialization::specialization(
+                context.specialize(db, vec![Type::TypeVar(view), int]),
+            ),
+            materialization_kind: MaterializationKind::Top,
+        };
+        let result = t
+            .apply_type_mapping_impl(db, &mapping, &ApplyTypeMappingVisitor::new(&env))
+            .as_typevar()
+            .expect("the retained typevar should remain a typevar");
+        let u_context = GenericContext::from_typevar_instances(db, &env, [u]);
+        let expected = specialize_typevar(db, &env, view, u_context, int);
+        assert_eq!(result.identity(db), expected.identity(db));
+        assert_eq!(
+            result.typevar(db).bound_or_constraints(db, &env),
+            expected.typevar(db).bound_or_constraints(db, &env),
+        );
+    }
+
+    #[test]
+    fn self_domain_projection_identity() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let Type::ClassLiteral(origin) = KnownClass::List.to_class_literal(db, &env) else {
+            panic!("expected the builtin list class literal");
+        };
+        let t = BoundTypeVarInstance::synthetic(
+            db,
+            &env,
+            Name::new_static("T"),
+            TypeVarVariance::Invariant,
+        );
+        let u = BoundTypeVarInstance::synthetic(
+            db,
+            &env,
+            Name::new_static("U"),
+            TypeVarVariance::Invariant,
+        );
+        let t_context = GenericContext::from_typevar_instances(db, &env, [t]);
+        let u_context = GenericContext::from_typevar_instances(db, &env, [u]);
+        let domain = KnownClass::List.to_specialized_instance(db, &env, &[Type::TypeVar(t)]);
+        let self_typevar = BoundTypeVarInstance::synthetic_self(
+            db,
+            SelfTypeVarOrigin::Class(origin),
+            domain,
+            BindingContext::Synthetic(env.program(db)),
+        );
+        let int = KnownClass::Int.to_instance(db, &env);
+        let str = KnownClass::Str.to_instance(db, &env);
+        let mapping = |context, ty| specialization_mapping(db, context, ty);
+        let projected_int = map_self(db, &env, self_typevar, &mapping(t_context, int));
+        let constructed_int = BoundTypeVarInstance::synthetic_self(
+            db,
+            SelfTypeVarOrigin::Class(origin),
+            KnownClass::List.to_specialized_instance(db, &env, &[int]),
+            BindingContext::Synthetic(env.program(db)),
+        );
+        assert_eq!(projected_int.identity(db), constructed_int.identity(db));
+
+        assert_eq!(
+            map_self(
+                db,
+                &env,
+                self_typevar,
+                &mapping(t_context, Type::TypeVar(t))
+            )
+            .identity(db),
+            self_typevar.identity(db)
+        );
+        assert_eq!(
+            projected_int.identity(db),
+            map_self(db, &env, self_typevar, &mapping(t_context, int)).identity(db)
+        );
+        assert_ne!(
+            projected_int.identity(db),
+            map_self(db, &env, self_typevar, &mapping(t_context, str)).identity(db)
+        );
+        let staged = map_self(
+            db,
+            &env,
+            map_self(
+                db,
+                &env,
+                self_typevar,
+                &mapping(t_context, Type::TypeVar(u)),
+            ),
+            &mapping(u_context, int),
+        );
+        assert_eq!(projected_int.identity(db), staged.identity(db));
+
+        let context = GenericContext::from_typevar_instances(db, &env, [t, self_typevar]);
+        let mapping_with_retained_self =
+            TypeMapping::ApplySpecialization(ApplySpecialization::Specialization {
+                specialization: context.specialize(db, vec![int, Type::TypeVar(self_typevar)]),
+            });
+        let retained_self = self_typevar
+            .apply_type_mapping_impl(
+                db,
+                &mapping_with_retained_self,
+                &ApplyTypeMappingVisitor::new(&env),
+            )
+            .as_typevar()
+            .expect("the retained Self should remain a typevar");
+        assert_eq!(retained_self.identity(db), projected_int.identity(db));
+
+        // Another view of the bound shares the binder identity, even after owner specialization.
+        let view = self_typevar.map_bound_or_constraints(db, |_| {
+            Some(TypeVarBoundOrConstraints::UpperBound(Type::object()))
+        });
+        assert_eq!(view.identity(db), self_typevar.identity(db));
+        let projected_view = map_self(db, &env, view, &mapping(t_context, int));
+        assert_eq!(projected_view.identity(db), projected_int.identity(db));
+        assert_eq!(
+            projected_view.typevar(db).bound_or_constraints(db, &env),
+            Some(TypeVarBoundOrConstraints::UpperBound(Type::object()))
+        );
+        assert_ne!(projected_view.typevar(db), projected_int.typevar(db));
+    }
+
+    #[test]
+    fn owned_self_freshening_commutes_with_projection() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let Type::ClassLiteral(origin) = KnownClass::List.to_class_literal(db, &env) else {
+            panic!("expected the builtin list class literal");
+        };
+        let t = BoundTypeVarInstance::synthetic(
+            db,
+            &env,
+            Name::new_static("T"),
+            TypeVarVariance::Invariant,
+        );
+        let domain = KnownClass::List.to_specialized_instance(db, &env, &[Type::TypeVar(t)]);
+        let self_typevar = BoundTypeVarInstance::synthetic_self(
+            db,
+            SelfTypeVarOrigin::Class(origin),
+            domain,
+            BindingContext::Synthetic(env.program(db)),
+        );
+        let context = GenericContext::from_typevar_instances(db, &env, [self_typevar, t]);
+        let freshen_mapping = TypeMapping::FreshenBoundTypeVars {
+            generic_context: context,
+            freshening: TypeVarFreshening::Offset(1),
+        };
+        let visitor = ApplyTypeMappingVisitor::new(&env);
+        let fresh_t = t
+            .apply_type_mapping_impl(db, &freshen_mapping, &visitor)
+            .as_typevar()
+            .expect("freshening a typevar should return a typevar");
+        let fresh_self = self_typevar
+            .apply_type_mapping_impl(db, &freshen_mapping, &visitor)
+            .as_typevar()
+            .expect("freshening a typevar should return a typevar");
+        let int = KnownClass::Int.to_instance(db, &env);
+        let t_context = GenericContext::from_typevar_instances(db, &env, [t]);
+        let fresh_t_context = GenericContext::from_typevar_instances(db, &env, [fresh_t]);
+        let mapping = |context| specialization_mapping(db, context, int);
+        let projected = map_self(db, &env, self_typevar, &mapping(t_context));
+        let projected_context = GenericContext::from_typevar_instances(db, &env, [projected, t]);
+        let projected_freshen = TypeMapping::FreshenBoundTypeVars {
+            generic_context: projected_context,
+            freshening: TypeVarFreshening::Offset(1),
+        };
+        let fresh_projected = projected
+            .apply_type_mapping_impl(db, &projected_freshen, &visitor)
+            .as_typevar()
+            .expect("freshening a typevar should return a typevar");
+        assert_ne!(fresh_self.identity(db), self_typevar.identity(db));
+        assert_eq!(
+            map_self(db, &env, fresh_self, &mapping(fresh_t_context)).identity(db),
+            fresh_projected.identity(db)
+        );
+    }
+
+    #[test]
+    fn materialized_self_domain_keeps_its_canonical_identity() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let Type::ClassLiteral(origin) = KnownClass::Dict.to_class_literal(db, &env) else {
+            panic!("expected the builtin dict class literal");
+        };
+        let t = BoundTypeVarInstance::synthetic(
+            db,
+            &env,
+            Name::new_static("T"),
+            TypeVarVariance::Invariant,
+        );
+        let domain =
+            KnownClass::Dict.to_specialized_instance(db, &env, &[Type::TypeVar(t), Type::any()]);
+        let self_typevar = BoundTypeVarInstance::synthetic_self(
+            db,
+            SelfTypeVarOrigin::Class(origin),
+            domain,
+            BindingContext::Synthetic(env.program(db)),
+        );
+        let materialized = self_typevar.materialize_impl(
+            db,
+            MaterializationKind::Top,
+            &ApplyTypeMappingVisitor::new(&env),
+        );
+        assert_ne!(materialized.typevar(db), self_typevar.typevar(db));
+        assert_eq!(materialized.identity(db), self_typevar.identity(db));
+
+        let context = GenericContext::from_typevar_instances(db, &env, [t]);
+        let mapping = TypeMapping::ApplySpecialization(ApplySpecialization::specialization(
+            context.specialize(db, vec![KnownClass::Int.to_instance(db, &env)]),
+        ));
+        let projected = map_self(db, &env, self_typevar, &mapping);
+        let projected_view = map_self(db, &env, materialized, &mapping);
+        assert_eq!(projected.identity(db), projected_view.identity(db));
+        assert_ne!(projected.typevar(db), projected_view.typevar(db));
+
+        let gradual_specialization =
+            ApplySpecialization::specialization(context.specialize(db, vec![Type::any()]));
+        let plain = map_self(
+            db,
+            &env,
+            self_typevar,
+            &TypeMapping::ApplySpecialization(gradual_specialization),
+        );
+        let materializing = map_self(
+            db,
+            &env,
+            self_typevar,
+            &TypeMapping::ApplySpecializationWithMaterialization {
+                specialization: gradual_specialization,
+                materialization_kind: MaterializationKind::Top,
+            },
+        );
+        assert_eq!(plain.identity(db), materializing.identity(db));
+        assert_ne!(plain.typevar(db), materializing.typevar(db));
+    }
+
+    #[test]
+    fn transposed_self_domain_keeps_its_canonical_identity() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let Type::ClassLiteral(origin) = KnownClass::Int.to_class_literal(db, &env) else {
+            panic!("expected the builtin int class literal");
+        };
+        let self_typevar = BoundTypeVarInstance::synthetic_self(
+            db,
+            SelfTypeVarOrigin::Class(origin),
+            KnownClass::Int.to_class_literal(db, &env),
+            BindingContext::Synthetic(env.program(db)),
+        );
+        let view = self_typevar.map_bound_or_constraints(db, |_| {
+            Some(TypeVarBoundOrConstraints::UpperBound(
+                KnownClass::Str.to_class_literal(db, &env),
+            ))
+        });
+        let transposed = self_typevar
+            .to_instance(db, &env)
+            .map(InstanceProjection::into_inner);
+        let transposed_view = view
+            .to_instance(db, &env)
+            .map(InstanceProjection::into_inner);
+        assert!(transposed.is_some());
+        assert!(transposed_view.is_some());
+        assert_eq!(
+            transposed.map(|ty| ty.identity(db)),
+            transposed_view.map(|ty| ty.identity(db))
+        );
+        assert_ne!(transposed, transposed_view);
     }
 
     #[test]
@@ -2734,6 +3567,15 @@ mod tests {
         assert_ne!(lazy, eager);
         assert_eq!(lazy.identity(&db), eager.identity(&db));
 
+        let context = GenericContext::from_typevar_instances(&db, &env, [u]);
+        let lazy_after_no_op = specialize_typevar(&db, &env, lazy, context, Type::TypeVar(v));
+        let eager_after_no_op = specialize_typevar(&db, &env, eager, context, Type::TypeVar(v));
+        assert_eq!(
+            lazy_after_no_op.identity(&db),
+            eager_after_no_op.identity(&db)
+        );
+        assert_eq!(lazy_after_no_op.identity(&db), lazy.identity(&db));
+
         let left = TypeVarSet::from_typevars(&db, [lazy, u, eager]);
         let right = TypeVarSet::from_typevars(&db, [eager, v, lazy]);
         let merged = left.merge(&db, right);
@@ -2748,6 +3590,85 @@ mod tests {
 
         let events = db.take_salsa_events();
         assert_function_query_was_not_run_by_name(&db, "lazy_bound_unchecked", None, &events);
+    }
+
+    #[test]
+    fn paramspec_specializations_preserve_component_bindings() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let paramspec = bound_typevar(
+            db,
+            &env,
+            "P",
+            TypeVarKind::Pep695ParamSpec,
+            None,
+            TypeVarNonce::NONE,
+        );
+        let other = bound_typevar(
+            db,
+            &env,
+            "Q",
+            TypeVarKind::Pep695ParamSpec,
+            None,
+            TypeVarNonce::NONE,
+        );
+        let args = paramspec.with_paramspec_attr(db, ParamSpecAttrKind::Args);
+        let kwargs = paramspec.with_paramspec_attr(db, ParamSpecAttrKind::Kwargs);
+        let string = KnownClass::Str.to_instance(db, &env);
+        let positional = Type::homogeneous_tuple(db, &env, string);
+        let keywords = KnownClass::Dict.to_specialized_instance(db, &env, &[string, string]);
+        let context = GenericContext::from_typevar_instances(db, &env, [paramspec, args, kwargs]);
+        let types = [Type::TypeVar(other), positional, keywords];
+        let mapping = TypeMapping::ApplySpecialization(ApplySpecialization::Partial {
+            generic_context: context,
+            types: &types,
+        });
+        for (variable, expected) in [
+            (paramspec, types[0]),
+            (args, positional),
+            (kwargs, keywords),
+        ] {
+            assert_eq!(
+                variable
+                    .apply_type_mapping_impl(db, &mapping, &ApplyTypeMappingVisitor::new(&env),),
+                expected,
+            );
+        }
+
+        // A base ParamSpec substitution still carries each component onto its replacement.
+        let mapping = TypeMapping::ApplySpecialization(ApplySpecialization::Single(
+            paramspec,
+            Type::TypeVar(other),
+            AliasPolicy::Expand,
+        ));
+        for attr in [ParamSpecAttrKind::Args, ParamSpecAttrKind::Kwargs] {
+            assert_eq!(
+                paramspec
+                    .with_paramspec_attr(db, attr)
+                    .apply_type_mapping_impl(db, &mapping, &ApplyTypeMappingVisitor::new(&env),),
+                Type::TypeVar(other.with_paramspec_attr(db, attr)),
+            );
+        }
+
+        // An exact component binding neither rewrites the base nor retags its replacement.
+        let other_kwargs = Type::TypeVar(other.with_paramspec_attr(db, ParamSpecAttrKind::Kwargs));
+        let mapping = TypeMapping::ApplySpecialization(ApplySpecialization::Single(
+            args,
+            other_kwargs,
+            AliasPolicy::Expand,
+        ));
+        for (variable, expected) in [
+            (paramspec, Type::TypeVar(paramspec)),
+            (args, other_kwargs),
+            (kwargs, Type::TypeVar(kwargs)),
+        ] {
+            assert_eq!(
+                variable
+                    .apply_type_mapping_impl(db, &mapping, &ApplyTypeMappingVisitor::new(&env),),
+                expected,
+            );
+        }
     }
 
     #[test]

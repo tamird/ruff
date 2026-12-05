@@ -1193,8 +1193,7 @@ def f(a: int, b: str) -> bool:
 
 kwargs: MyKwargs = {"b": "hello"}
 p = partial(f, **kwargs)
-# TODO: should be `partial[(a: int, *, b: str = ...) -> bool]`
-reveal_type(p)  # revealed: partial[bool]
+reveal_type(p)  # revealed: partial[(a: int, *, b: str = ...) -> bool]
 ```
 
 ### Kwargs splat with union of TypedDicts
@@ -1269,26 +1268,24 @@ def f(a: int, b: str, c: float) -> bool:
 
 kwargs: MyKwargs = {"c": 3.14}
 p = partial(f, b="hello", **kwargs)
-# TODO: should be `partial[(a: int, *, b: str = "hello", c: int | float = ...) -> bool]`
-reveal_type(p)  # revealed: partial[bool]
+reveal_type(p)  # revealed: partial[(a: int, *, b: str = "hello", c: float = ...) -> bool]
 ```
 
 ### Fallback for kwargs splat with dict
 
-A dictionary stored in a variable may change before unpacking, so its contents do not determine a
-precise partial signature. In particular, we don't know whether a required parameter like `b` will
-be supplied by the mapping, so we can't safely choose between a reduced signature where `b` remains
-required and one where `b` becomes a defaulted keyword-only parameter.
+When the dictionary's keys are unknown, a required parameter such as `b` may remain required or
+become a defaulted keyword-only parameter.
 
 ```py
 from functools import partial
+from typing import Any
 
 def f(a: int, b: str) -> bool:
     return True
 
-kwargs = {"a": 1}
-p = partial(f, **kwargs)
-reveal_type(p)  # revealed: partial[bool]
+def _(kwargs: dict[str, Any]):
+    p = partial(f, **kwargs)
+    reveal_type(p)  # revealed: partial[bool]
 ```
 
 ### Fallback for kwargs splat with optional TypedDict keys

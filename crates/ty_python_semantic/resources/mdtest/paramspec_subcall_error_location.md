@@ -444,7 +444,7 @@ from typing import Callable, overload
 @overload
 def wrap[**P](callback: Callable[P, None], *args: P.args, **kwargs: P.kwargs) -> None: ...
 @overload
-def wrap(value: int, first: int, second: int) -> None: ...
+def wrap(callback: int, first: int, second: int) -> None: ...
 def wrap(callback: Callable[..., None] | int, *args: object, **kwargs: object) -> None: ...
 def keyword_callback(*, value: int) -> None: ...
 def positional_callback(*values: int) -> None: ...
@@ -473,7 +473,7 @@ info: Matching overload defined here
 4 | def wrap[**P](callback: Callable[P, None], *args: P.args, **kwargs: P.kwargs) -> None: ...
   |     ^^^^                                                  ------------------ Parameter declared here
 info: Non-matching overloads for function `wrap`:
-info:   (value: int, first: int, second: int) -> None
+info:   (callback: int, first: int, second: int) -> None
 ```
 
 A positional argument belongs to `*args`, even when the callback accepts it through `*values`.
@@ -499,7 +499,7 @@ info: Matching overload defined here
 4 | def wrap[**P](callback: Callable[P, None], *args: P.args, **kwargs: P.kwargs) -> None: ...
   |     ^^^^                                   ------------- Parameter declared here
 info: Non-matching overloads for function `wrap`:
-info:   (value: int, first: int, second: int) -> None
+info:   (callback: int, first: int, second: int) -> None
 ```
 
 ## Forwarding through a callable object

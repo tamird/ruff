@@ -5,13 +5,17 @@
 //! The support of a node is the union of the supports of every constraint reachable from that
 //! node.
 
-use std::ops::{BitOrAssign, Sub};
+use std::ops::{BitOrAssign, ControlFlow, Sub};
 
-use crate::Db;
-use crate::types::constraints::{ConstraintSetStorage, TypeVarId};
+use crate::types::constraints::{
+    Constraint, ConstraintId, ConstraintSetStorage, NodeId, SolutionLimits, TypeVarId,
+    projection::ProjectionError, solutions::Validations,
+};
 use crate::types::typevar::TypeVarSet;
+use crate::{Db, ProgramEnvironment};
 
 use ruff_index::newtype_index;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 #[newtype_index]
@@ -27,6 +31,98 @@ pub(super) struct Support {
 const CHUNK_SIZE: usize = usize::BITS as usize;
 
 impl Support {
+    pub(super) fn close_over_constraints(
+        &mut self,
+        storage: &ConstraintSetStorage<'_>,
+        constraints: impl Iterator<Item = ConstraintId> + Clone,
+    ) -> bool {
+        let typevar_count = storage.typevars.len()
+            + storage
+                .compacted
+                .as_ref()
+                .map_or(0, |inner| inner.typevars.len());
+        loop {
+            let support_len = self
+                .iter_chunks()
+                .map(|chunk| chunk.count_ones() as usize)
+                .sum::<usize>();
+            if support_len == typevar_count {
+                return true;
+            }
+
+            let mut any_added = false;
+            for constraint in constraints.clone() {
+                let constraint_support = storage.constraint_support(constraint);
+                if constraint_support.overlaps_with(self)
+                    && constraint_support.contains_more_than(self)
+                {
+                    any_added = true;
+                    *self |= constraint_support;
+                }
+            }
+
+            if !any_added {
+                return false;
+            }
+        }
+    }
+
+    /// Collects free variables, including dependencies in quantified declarations.
+    /// Binder locals contribute to ordinary support but cannot supply ambient assumptions.
+    pub(super) fn free_variables<'db>(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &mut ConstraintSetStorage<'db>,
+        node: NodeId,
+        limits: &mut SolutionLimits<'_>,
+    ) -> ControlFlow<ProjectionError, Self> {
+        fn collect<'db>(
+            db: &'db dyn Db,
+            env: &ProgramEnvironment<'db>,
+            storage: &mut ConstraintSetStorage<'db>,
+            node: NodeId,
+            limits: &mut SolutionLimits<'_>,
+            completed: &mut FxHashMap<NodeId, Support>,
+        ) -> ControlFlow<ProjectionError, Support> {
+            if node.is_terminal() {
+                return ControlFlow::Continue(Support::default());
+            }
+            if let Some(support) = completed.get(&node) {
+                return ControlFlow::Continue(support.clone());
+            }
+            limits.visit_node()?;
+            let interior = storage.interior_node_data(node);
+            let mut support = match storage.constraint_data(interior.constraint).clone() {
+                Constraint::Atomic(_) => storage.constraint_support(interior.constraint).clone(),
+                Constraint::Existential(existential) => {
+                    let mut support =
+                        collect(db, env, storage, existential.body, limits, completed)?;
+                    let declarations =
+                        Validations::from_locals(db, env, storage, &existential.locals);
+                    for constraint in declarations.constraints() {
+                        support |= storage.constraint_support(constraint.into_inner());
+                    }
+                    &support - &existential.locals
+                }
+            };
+            for child in [interior.if_true, interior.if_uncertain, interior.if_false] {
+                support |= &collect(db, env, storage, child, limits, completed)?;
+            }
+            completed.insert(node, support.clone());
+            ControlFlow::Continue(support)
+        }
+
+        collect(db, env, storage, node, limits, &mut FxHashMap::default())
+    }
+
+    pub(super) fn from_typevars(typevars: impl IntoIterator<Item = TypeVarId>) -> Self {
+        let mut result = Self::default();
+        for typevar in typevars {
+            result.insert(typevar);
+        }
+        result
+    }
+
     pub(super) fn from_typevar_set<'db>(
         db: &'db dyn Db,
         storage: &mut ConstraintSetStorage<'db>,
@@ -95,6 +191,12 @@ impl Support {
                 Some(TypeVarId::from_usize(chunk_start + index))
             })
         })
+    }
+
+    fn contains_more_than(&self, other: &Self) -> bool {
+        let lhs = self.iter_chunks();
+        let rhs = other.iter_chunks().chain(std::iter::repeat(0));
+        std::iter::zip(lhs, rhs).any(|(lhs, rhs)| (lhs & !rhs) != 0)
     }
 
     /// Returns whether this support contains any type variables in common with `other`.
