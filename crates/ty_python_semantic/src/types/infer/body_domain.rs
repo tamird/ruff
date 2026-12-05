@@ -137,7 +137,15 @@ pub fn check_fixed_function_body<'db>(
     }
     let mut diagnostics = TypeCheckDiagnostics::default();
     if let Some(inferred) = inference.diagnostics() {
-        diagnostics.extend(inferred);
+        let ordinary = super::infer_complete_scope_types(db, scope).diagnostics();
+        diagnostics.extend_filtered(inferred, |diagnostic| {
+            ordinary.is_none_or(|ordinary| {
+                !ordinary.diagnostics().iter().any(|existing| {
+                    existing.id() == diagnostic.id()
+                        && existing.primary_span() == diagnostic.primary_span()
+                })
+            })
+        });
     }
     Ok(diagnostics)
 }
