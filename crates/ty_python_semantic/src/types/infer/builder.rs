@@ -9811,11 +9811,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         infer_elt_expression(self, (i, elt, tcx.with_expected_type(elt_tcx)))
                     });
 
-                // Without an element context, consecutive promotable literals of the same
-                // builtin class contribute the same bound and tuple-size promotion constraint.
+                // Keep promotable evidence until sibling arguments have supplied the missing
+                // element context. Eager widening here can make a literal-only callback
+                // incompatible before the next generic inference round can constrain the list.
+                let defer_promotion =
+                    has_unspecialized_context && elt_tcx.is_none_or(|ty| ty.is_never());
+
+                // Consecutive literals of the same builtin class contribute the same bound
+                // only when they are promoted. Keep distinct literals while context is pending.
                 let literal_class = match inferred_elt_ty {
                     Type::LiteralValue(literal)
-                        if elt_tcx.is_none()
+                        if !defer_promotion
+                            && elt_tcx.is_none()
                             && literal.is_promotable()
                             && !elt.is_starred_expr() =>
                     {
@@ -9834,11 +9841,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         && element_matches_context(inferred_elt_ty, elt_tcx)
                 });
 
-                // Keep promotable evidence until sibling arguments have supplied the missing
-                // element context. Eager widening here can make a literal-only callback
-                // incompatible before the next generic inference round can constrain the list.
-                let defer_promotion =
-                    has_unspecialized_context && elt_tcx.is_none_or(|ty| ty.is_never());
                 let promoted_elt_ty = if defer_promotion {
                     inferred_elt_ty
                 } else {
