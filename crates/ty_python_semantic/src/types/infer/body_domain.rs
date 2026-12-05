@@ -350,11 +350,53 @@ impl<'db> FunctionBodyView<'db> {
         bound_call_input_types(self.db, &env, callee, &arguments)
     }
 
-    /// Observe dictionary entries at an expression in this body, including local updates.
-    pub fn dictionary_items(self, expression: &ast::Expr) -> Option<DictionaryItems<'db>> {
+    /// Observe a dictionary argument after all arguments of this call have evaluated.
+    ///
+    /// The expression must be a direct positional or named argument in this body.
+    pub fn dictionary_argument(
+        self,
+        call: &ast::ExprCall,
+        expression: &ast::Expr,
+    ) -> Option<DictionaryItems<'db>> {
         let file = self.scope().program_file(self.db);
         let index = semantic_index(self.db, file);
-        let scope = index.scope_id(index.try_expression_scope_id(expression)?);
+        let scope = index.scope_id(index.try_expression_scope_id(&ast::ExprRef::Call(call))?);
+        let is_argument = |candidate: &ast::Expr| std::ptr::eq(candidate, expression);
+        if !call.arguments.args.iter().any(is_argument)
+            && !call
+                .arguments
+                .keywords
+                .iter()
+                .any(|keyword| keyword.arg.is_some() && is_argument(&keyword.value))
+        {
+            return None;
+        }
+        let reachability = ReachabilityEvaluationCache::new(
+            scope,
+            index
+                .use_def_map(scope.file_scope_id(self.db))
+                .reachability_constraints(),
+        )
+        .with_body_domain(Some(self.domain));
+        let ty = self.expression_type(expression)?;
+        if crate::types::dictionary::contents::needs_call_snapshot(
+            self.db,
+            scope,
+            call,
+            expression,
+            &reachability,
+            |expr| self.expression_type(expr),
+        )? {
+            return crate::types::dictionary::contents::at_snapshot(
+                self.db,
+                scope,
+                expression,
+                call.into(),
+                ty,
+                &reachability,
+            )
+            .ok();
+        }
         self.observe_dictionary(expression, scope).ok()
     }
 
