@@ -11050,7 +11050,7 @@ mod tests {
             );
             bounds.upper = upper_bound;
             assert_eq!(
-                CandidateSolutions::preliminary_solve(db, &env, &builder, &bounds),
+                CandidateSolutions::preliminary_solver(db, &env)(&bounds),
                 PathBoundSolution::Solved(expected),
                 "{} with upper {} ({provenance:?})",
                 lower.display(db, &env),
@@ -11079,7 +11079,7 @@ mod tests {
                 TypeVarSet::from_typevars(db, [t]),
             );
             bounds.upper = upper;
-            CandidateSolutions::preliminary_solve(db, &env, &builder, &bounds)
+            CandidateSolutions::preliminary_solver(db, &env)(&bounds)
         };
 
         for (lower, upper, provenance, expected) in [
