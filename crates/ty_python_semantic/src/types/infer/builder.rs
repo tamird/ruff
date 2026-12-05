@@ -14271,13 +14271,38 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                     None => peer_types = Some(UnionAccumulator::new(ty)),
                                 }
                             }
-                            IntersectionBuilder::new(db, env)
-                                .add_positive(ty)
-                                .add_negative(match op {
-                                    ast::BoolOp::And => Type::AlwaysTruthy,
-                                    ast::BoolOp::Or => Type::AlwaysFalsy,
-                                })
-                                .build()
+                            let (observed, excluded) = match op {
+                                ast::BoolOp::And => (Type::AlwaysFalsy, Type::AlwaysTruthy),
+                                ast::BoolOp::Or => (Type::AlwaysTruthy, Type::AlwaysFalsy),
+                            };
+                            let is_range = |ty: Type<'db>| {
+                                ty.resolve_type_alias(db).as_nominal_instance().is_some_and(
+                                    |instance| instance.known_class(db) == Some(KnownClass::Range),
+                                )
+                            };
+                            let has_range = |ty: Type<'db>| {
+                                is_range(ty)
+                                    || ty.resolve_type_alias(db).as_intersection().is_some_and(
+                                        |intersection| intersection.iter_positive(db).any(is_range),
+                                    )
+                            };
+                            let narrow = |ty: Type<'db>| {
+                                let result = IntersectionBuilder::new(db, env).add_positive(ty);
+                                // A range is final and its length cannot change. Its truth value
+                                // on this path still holds when the result is tested again.
+                                if has_range(ty) {
+                                    result.add_positive(observed).build()
+                                } else {
+                                    result.add_negative(excluded).build()
+                                }
+                            };
+                            if let Type::Union(union) = ty.resolve_type_alias(db)
+                                && union.elements(db).iter().copied().any(has_range)
+                            {
+                                union.map(db, env, |element| narrow(*element))
+                            } else {
+                                narrow(ty)
+                            }
                         }
                     }
                 }

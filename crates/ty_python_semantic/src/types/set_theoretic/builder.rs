@@ -45,7 +45,6 @@ use std::ops::ControlFlow;
 
 use super::generic_gradual_intersections::{GenericIntersection, generic_gradual_intersection};
 use super::{OrderedUnionInput, RecursivelyDefined, WIDE_UNION};
-use crate::types::call::has_exact_runtime_class;
 use crate::types::enums::EnumComplement;
 use crate::types::function::FunctionLiteral;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
@@ -3403,31 +3402,6 @@ impl<'db> InnerIntersectionBuilder<'db> {
         }
 
         self.simplify_constrained_typevars(db, env);
-
-        // `range & ~AlwaysTruthy & ~AlwaysFalsy` is empty: a range's length cannot
-        // change between truthiness checks. The same holds for other exact immutable
-        // builtins; a mutable container or custom `__bool__` may change instead.
-        if self
-            .negative
-            .iter()
-            .any(|ty| ty.resolve_type_alias(db) == Type::AlwaysTruthy)
-            && self
-                .negative
-                .iter()
-                .any(|ty| ty.resolve_type_alias(db) == Type::AlwaysFalsy)
-            && self.positive.iter().any(|ty| {
-                let ty = ty.resolve_type_alias(db);
-                let Type::NominalInstance(instance) = ty else {
-                    return false;
-                };
-                instance
-                    .known_class(db)
-                    .is_some_and(KnownClass::has_stable_truthiness)
-                    && has_exact_runtime_class(db, env, ty)
-            })
-        {
-            return Type::Never;
-        }
 
         // If any typevars are in `self.positive`, speculatively solve all bounded type variables
         // to their upper bound and all constrained type variables to the union of their constraints.
