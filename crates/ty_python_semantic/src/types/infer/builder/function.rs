@@ -1537,6 +1537,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 Type::unknown()
             };
 
+            let ty = self
+                .context
+                .body_domain
+                .and_then(|domain| domain.parameter_binding_type(db, definition))
+                .unwrap_or(ty);
             self.add_binding(parameter.into(), definition)
                 .insert(self, ty);
         }
