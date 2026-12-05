@@ -3384,22 +3384,24 @@ def _(a: A, b: list[A]):
     x1: A = pair_with_list(a, [{"a": 1, "b": 2}])
     reveal_type(x1)  # revealed: A
 
-    # TODO: This should solve to `A`.
     x2 = pair_with_list(a, [{"a": 1, "b": 2}])
-    reveal_type(x2)  # revealed: A | dict[str, int]
+    reveal_type(x2)  # revealed: A
 
     x3 = pair_with_sequence(a, [{"a": 1, "b": 2}])
     reveal_type(x3)  # revealed: A
 
-    # TODO: This should solve to `A`.
-    x4 = list_pair(b, [{"a": 1, "b": 2}])  # error: [invalid-argument-type]
-    reveal_type(x4)  # revealed: A | dict[str, int]
+    x4 = list_pair(b, [{"a": 1, "b": 2}])
+    reveal_type(x4)  # revealed: A
 
     x5 = pair({"a": 1, "b": 2}, a)
     reveal_type(x5)  # revealed: A
 
     x6 = pair(a, {"a": 1, "b": 2})
     reveal_type(x6)  # revealed: A
+
+
+def _(value: A | dict[str, int]):
+    reveal_type(pair_with_list(value, [{"a": 1, "b": 2}]))  # revealed: A | dict[str, int]
 ```
 
 A call argument contributes constraints to its siblings even if they form an arbitrary subset of its

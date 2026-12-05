@@ -6781,8 +6781,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             None,
         );
 
-        // Let other arguments constrain a bounded parameter before a fresh list's
-        // elements are widened against its upper bound.
+        // Let other arguments constrain a type variable before a fresh list supplies
+        // its own element type.
+        let env = self.program_environment();
         let mut deferred = SmallVec::<[usize; 2]>::new();
         let bounded = |context: &ArgumentTypeContext<'db>| {
             let ArgumentTypeContext::Standard {
@@ -6801,14 +6802,47 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .zip(arguments_tcx.iter_mut())
                 .enumerate()
             {
-                if matches!(argument.value(), ast::Expr::List(_))
-                    && generic_arguments.contains(&index)
+                let ast::Expr::List(list) = argument.value() else {
+                    continue;
+                };
+                let nested_dict = call_expression_tcx.expected_type().is_none()
+                    && list.elts.iter().any(ast::Expr::is_dict_expr);
+                let needs_sibling_context = |context: &ArgumentTypeContext<'db>| {
+                    if bounded(context) {
+                        return true;
+                    }
+                    if !nested_dict {
+                        return false;
+                    }
+                    let ArgumentTypeContext::Standard {
+                        raw_parameter_type,
+                        context,
+                        ..
+                    } = context
+                    else {
+                        return false;
+                    };
+                    raw_parameter_type
+                        .known_specialization(db, env, KnownClass::List)
+                        .is_some_and(|list| matches!(list.types(db), [Type::TypeVar(_)]))
+                        && context.expected_type().is_some_and(|expected| {
+                            expected
+                                .known_specialization(db, env, KnownClass::List)
+                                .is_some_and(|list| {
+                                    matches!(
+                                        list.types(db),
+                                        [Type::Dynamic(DynamicType::UnspecializedTypeVar)]
+                                    )
+                                })
+                        })
+                };
+                if generic_arguments.contains(&index)
                     && context.as_ref().is_some_and(|context| match context {
                         MatchingArgumentTypeContext::Unique(context) => {
-                            context.as_ref().is_some_and(bounded)
+                            context.as_ref().is_some_and(needs_sibling_context)
                         }
                         MatchingArgumentTypeContext::Many(contexts) => {
-                            contexts.iter().flatten().any(bounded)
+                            contexts.iter().flatten().any(needs_sibling_context)
                         }
                     })
                 {

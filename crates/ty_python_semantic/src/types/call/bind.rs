@@ -9723,6 +9723,14 @@ impl<'db> Binding<'db> {
             ));
         }
 
+        let fresh_list_element = fresh_list_hint.and_then(|specialization| {
+            let list = parameter_type.known_specialization(db, env, KnownClass::List)?;
+            let [Type::TypeVar(variable)] = list.types(db) else {
+                return None;
+            };
+            let element = specialization.get(db, *variable)?;
+            element.is_typed_dict().then_some(element)
+        });
         let mut tcx_kind = TypeContextKind::preference();
 
         // If this is a generic call, specialize the parameter type using the computed constraints.
@@ -9867,9 +9875,18 @@ impl<'db> Binding<'db> {
             tcx_kind = call_expression_tcx.kind();
         }
 
+        let ordinary_context = TypeContext::new(Some(parameter_type), tcx_kind);
+        if let Some(element) = fresh_list_element {
+            let preferred = KnownClass::List.to_specialized_instance(db, env, &[element]);
+            return Some(ArgumentTypeContext::Standard {
+                raw_parameter_type: original_parameter_type,
+                context: TypeContext::new(Some(preferred), TypeContextKind::Inferred),
+                fallback: Some(ordinary_context),
+            });
+        }
         Some(ArgumentTypeContext::standard(
             original_parameter_type,
-            TypeContext::new(Some(parameter_type), tcx_kind),
+            ordinary_context,
         ))
     }
 
