@@ -1646,6 +1646,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .context
             .body_domain
             .map_or(ty, |domain| domain.specialize_type(self.db(), ty));
+        if self.context.body_domain.is_none()
+            && let Some(entry_ty) = self.db().provided_annotated_parameter_entry(definition, ty)
+            && entry_ty.is_assignable_to(self.db(), self.program_environment(), ty)
+        {
+            // Keep the incoming argument's type while retaining the source declaration
+            // for later assignments. Gradual assignability can hold in both directions.
+            if definition.category(self.db(), self.module()).is_declaration() {
+                self.declarations.insert(definition, DeclaredType::from_type(ty));
+            }
+            self.bindings.insert(definition, entry_ty);
+            return;
+        }
         let projected_entry = self
             .context
             .body_domain

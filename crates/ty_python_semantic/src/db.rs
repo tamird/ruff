@@ -100,6 +100,18 @@ pub trait Db: PythonCoreDb {
         None
     }
 
+    /// Supplies a narrower initial value for an annotated parameter.
+    ///
+    /// The implementation must establish that the initial value applies to every
+    /// call. The parameter's declaration and the callable signature stay unchanged.
+    fn provided_annotated_parameter_entry<'db>(
+        &'db self,
+        _definition: Definition<'db>,
+        _declared: crate::types::Type<'db>,
+    ) -> Option<crate::types::Type<'db>> {
+        None
+    }
+
     /// Supplies an expected return value for checking an unannotated function body.
     ///
     /// Source and external return annotations take precedence. The supplied type provides
