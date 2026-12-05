@@ -1130,7 +1130,7 @@ impl<'m> CompletionCursor<'m> {
     /// nodes belong to `parsed`. Comments and offsets outside a UTF-8 boundary
     /// in the source return `None`.
     pub fn new(
-        db: &dyn Db,
+        db: &dyn ruff_db::Db,
         parsed: &'m ParsedModuleRef,
         source: &'m SourceText,
         offset: TextSize,
