@@ -655,10 +655,12 @@ impl Parsed<ModModule> {
         &mut self,
         transform: impl FnOnce(&mut Suite, &Tokens) -> Vec<ParseError>,
     ) {
-        let errors = transform(&mut self.syntax.body, &self.tokens);
+        let errors = transform(&mut self.parsed.syntax.body, &self.tokens);
         if !errors.is_empty() {
-            self.errors.extend(errors);
-            self.errors.sort_by_key(|error| error.location.start());
+            self.parsed.errors.extend(errors);
+            self.parsed
+                .errors
+                .sort_by_key(|error| error.location.start());
         }
     }
 
