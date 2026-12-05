@@ -154,7 +154,6 @@ impl<'db> Type<'db> {
             false,
             None,
             None,
-            Box::default(),
         );
         let environment = ProgramEnvironment::from_file(anchor.program_file(db));
         Self::instance(
