@@ -17,6 +17,57 @@ use ty_python_core::program::Program;
 use ty_python_core::{ProgramFile, TestProgramDb as _};
 
 #[test]
+fn stored_function_shadows_method_but_not_property() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_dedented(
+        "/src/namespace.py",
+        "
+        def external(argument: str) -> str:
+            return argument
+
+        class Namespace:
+            def callback(self, argument: int) -> int:
+                return argument
+
+            @property
+            def property_value(self) -> str:
+                return 'from property'
+        ",
+    )?;
+    let path = system_path_to_file(&db, "/src/namespace.py")?;
+    let env = db.program_environment();
+    let file = ProgramFile::new(&db, path, env.program(&db));
+    let base = global_symbol(&db, file, "Namespace").place.expect_type();
+    let Type::ClassLiteral(ClassLiteral::Static(class)) = base else {
+        panic!("expected the Namespace class");
+    };
+    let function = global_symbol(&db, file, "external").place.expect_type();
+    let namespace = Type::instance_with_read_only_fields(
+        &db,
+        class.definition(&db),
+        Name::new("Namespace"),
+        base,
+        Box::new([
+            (Name::new("callback"), function),
+            (Name::new("property_value"), function),
+        ]),
+    );
+
+    let callback = namespace.member(&db, &env, "callback");
+    assert!(callback.place.is_definitely_bound());
+    assert_eq!(callback.place.expect_type(), function);
+    assert!(callback.qualifiers.contains(TypeQualifiers::FINAL));
+    assert_eq!(
+        namespace
+            .member(&db, &env, "property_value")
+            .place
+            .expect_type(),
+        KnownClass::Str.to_instance(&db, &env),
+    );
+    Ok(())
+}
+
+#[test]
 fn member_lookup_result_size() {
     // Property diagnostics must not enlarge every cached member lookup.
     assert_eq!(
