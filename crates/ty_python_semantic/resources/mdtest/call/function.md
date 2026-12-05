@@ -242,7 +242,7 @@ def unknown(value):
     return {"key": value}
 
 def gradual(func: Callable[[object], dict[str, Any]]) -> None:
-    reveal_type(map_attr(func, map_selected, compose_dict))  # revealed: Unknown
+    reveal_type(map_attr(func, map_selected, compose_dict))  # revealed: dict[str, Any] | Selected[dict[str, Any]]
     reveal_type(map_attr(unknown, map_selected, compose_dict))  # revealed: Unknown
 
 def wrong_selected[K, V](func: Callable[[object], dict[K, V]], branches: Mapping[str, object]) -> Selected[dict[K, bytes]]:
@@ -257,7 +257,7 @@ def string_selected[K: str, V](func: Callable[[object], dict[K, V]], branches: M
     raise NotImplementedError
 
 def bad_bound[K, V](func: Callable[[object], dict[K, V]]) -> None:
-    reveal_type(map_attr(func, string_selected, compose_dict))  # revealed: Unknown
+    map_attr(func, string_selected, compose_dict)  # error: [invalid-argument-type]
 
 def bad_result[K, V](func: Callable[[object], dict[K, V]]) -> list[V]:
     # error: [invalid-explicit-return]
@@ -345,8 +345,7 @@ reveal_type(map(convert, [b"a"]))  # revealed: map[Result[bytes]]
 map(convert, [1])
 
 def check_wrapped(value: Result[str]) -> None:
-    # TODO(astral-sh/ty#2799): Infer map[Result[str]] for the wrapped overload.
-    reveal_type(map(convert, [value]))  # revealed: map[Unknown]
+    reveal_type(map(convert, [value]))  # revealed: map[Result[str]]
 ```
 
 ## Decorated
