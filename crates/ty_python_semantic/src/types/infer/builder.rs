@@ -11612,6 +11612,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             Some(self.reachability_cache()),
         );
 
+        let resolver = resolver.with_annotation_namespace(
+            expr_ref,
+            self.inference_flags()
+                .contains(InferenceFlags::IN_TYPE_EXPRESSION)
+                || self.in_string_annotation(),
+        );
         let resolved_load = resolver.resolve(|source| {
             if matches!(
                 source.kind(),
@@ -11628,6 +11634,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         if let Some(ty) = resolved_load.deprecation_target.ignore_possibly_undefined() {
             self.check_deprecated(expr_ref, ty);
+        }
+
+        if resolved_load.used_annotation_namespace {
+            self.store_type_expression_flags(expr_ref, TypeExpressionFlags::ANNOTATION_NAMESPACE);
         }
 
         (resolved_load.place, resolved_load.constraint_keys)

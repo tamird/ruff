@@ -89,6 +89,25 @@ pub fn definitions_for_name<'db>(
     let db = model.db();
     let env = model.program_environment();
 
+    if let Some(name) = node.expr_name()
+        && let Some(resolution) = model.annotation_namespace_definitions(name)
+    {
+        return resolution
+            .definitions()
+            .iter()
+            .flat_map(|definition| {
+                let env = ProgramEnvironment::from_definition(*definition);
+                definition_resolution::resolve_definition(
+                    db,
+                    &env,
+                    *definition,
+                    Some(name_str),
+                    alias_resolution,
+                )
+            })
+            .collect();
+    }
+
     // Get the scope for this name expression
     let Some(scope) = model.scope(node) else {
         return vec![];

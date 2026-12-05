@@ -197,6 +197,9 @@ bitflags::bitflags! {
 
         /// The expression refers to a `TypeVarTuple` without unpacking it.
         const INVALID_BARE_TYPE_VAR_TUPLE = 1 << 2;
+
+        /// Lookup reached the namespace supplied for this annotation use.
+        const ANNOTATION_NAMESPACE = 1 << 3;
     }
 }
 
@@ -1179,6 +1182,11 @@ impl<'db> ScopeInference<'db> {
 
     fn fallback_type(&self) -> Option<Type<'db>> {
         self.extra.as_ref().and_then(|extra| extra.cycle_recovery)
+    }
+
+    pub(crate) fn uses_annotation_namespace(&self, expression: ast::ExprRef<'_>) -> bool {
+        self.type_expression_flags(expression)
+            .contains(TypeExpressionFlags::ANNOTATION_NAMESPACE)
     }
 
     /// Returns whether the given expression is a string annotation

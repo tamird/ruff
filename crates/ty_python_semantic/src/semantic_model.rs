@@ -75,6 +75,14 @@ impl<'db> SemanticModel<'db> {
         self.file.python_file(self.db)
     }
 
+    pub(crate) fn annotation_namespace_definitions(
+        &self,
+        name: &ast::ExprName,
+    ) -> Option<DefinitionResolution<'db>> {
+        self.db.annotation_namespace(self.file)?;
+        self.reaching_definitions_impl(name, true)
+    }
+
     pub fn program_file(&self) -> ProgramFile<'db> {
         self.file
     }
@@ -443,6 +451,14 @@ impl<'db> SemanticModel<'db> {
     /// Returns `None` if the scope is unavailable, the name is a plain assignment or deletion
     /// target, or inference skipped the name inside a string annotation.
     pub fn reaching_definitions(&self, name: &ast::ExprName) -> Option<DefinitionResolution<'db>> {
+        self.reaching_definitions_impl(name, false)
+    }
+
+    fn reaching_definitions_impl(
+        &self,
+        name: &ast::ExprName,
+        require_annotation_namespace: bool,
+    ) -> Option<DefinitionResolution<'db>> {
         if name.ctx.is_del() {
             return None;
         }
@@ -475,6 +491,15 @@ impl<'db> SemanticModel<'db> {
         };
         let resolver = PlaceLoadResolver::new(self.db, &env, index, scope, &place_expr, mode, None);
 
+        let uses_annotation_namespace = scope_inference.uses_annotation_namespace(expression);
+        if require_annotation_namespace && !uses_annotation_namespace {
+            return None;
+        }
+        let resolver = if uses_annotation_namespace {
+            resolver.with_annotation_namespace(expression, true)
+        } else {
+            resolver
+        };
         Some(DefinitionResolution::from_resolver(self.db, resolver))
     }
 
@@ -1169,6 +1194,99 @@ mod tests {
     use ruff_source_file::LineIndex;
     use ruff_text_size::{Ranged, TextRange};
     use ty_python_core::ProgramFile;
+
+    #[test]
+    fn supplied_annotation_names_have_types_and_definitions() -> anyhow::Result<()> {
+        use crate::Db as _;
+        use crate::types::definition_resolution::ImportAliasResolution;
+        use crate::types::ide_support::definitions_for_name;
+
+        let path = "/src/has_annotation_namespace.py";
+        let namespace = "/src/annotation_namespace.pyi";
+        let mut db = TestDbBuilder::new()
+            .with_python_version(ast::PythonVersion::PY312)
+            .with_file("/src/stale_donor.pyi", "type Entry = str\n")
+            .with_file("/src/namespace_donor.pyi", "type Entry = int\n")
+            .with_file(namespace, "import sys\nif sys.version_info >= (3, 12):\n    from namespace_donor import Entry\nelse:\n    from stale_donor import Entry\n__all__ = ['Entry']\nTag = 7\n")
+            .with_file(
+                path,
+                concat!(
+                    "from typing import Annotated\n",
+                    "item: Entry = 'wrong'\n",
+                    "tagged: Annotated[int, Tag] = 1\n",
+                    "quoted: \"Entry\" = 'wrong'\n",
+                    "type Local = Entry\n",
+                    "runtime = Entry\n",
+                ),
+            )
+            .build()?;
+        let file = system_path_to_file(&db, path).unwrap();
+        let namespace = system_path_to_file(&db, namespace).unwrap();
+        db.set_annotation_namespace(file, namespace);
+        let program = db.program_file(file);
+        let module = parsed_module(&db, program.python_file(&db)).load(&db);
+        let model = SemanticModel::new(&db, program);
+        let check_definition = |model: &SemanticModel<'_>, name: &ast::ExprName| {
+            let definitions = definitions_for_name(
+                model,
+                name.id.as_str(),
+                name.into(),
+                ImportAliasResolution::ResolveAliases,
+            );
+            let [definition] = definitions.as_slice() else {
+                panic!("expected one annotation definition, got {definitions:?}");
+            };
+            let owner = if name.id == "Tag" {
+                namespace
+            } else {
+                system_path_to_file(&db, "/src/namespace_donor.pyi").unwrap()
+            };
+            assert_eq!(definition.focus_range(&db).file(), owner);
+        };
+        let annotation = module.suite()[1].as_ann_assign_stmt().unwrap();
+        check_definition(&model, annotation.annotation.as_name_expr().unwrap());
+
+        let annotated = module.suite()[2].as_ann_assign_stmt().unwrap();
+        let subscript = annotated.annotation.as_subscript_expr().unwrap();
+        let arguments = subscript.slice.as_tuple_expr().unwrap();
+        check_definition(&model, arguments.elts[1].as_name_expr().unwrap());
+
+        let quoted = module.suite()[3].as_ann_assign_stmt().unwrap();
+        let string = quoted.annotation.as_string_literal_expr().unwrap();
+        let (parsed, annotation_model) = model.enter_string_annotation(string).unwrap();
+        check_definition(&annotation_model, parsed.expr().as_name_expr().unwrap());
+
+        let alias = module.suite()[4].as_type_alias_stmt().unwrap();
+        check_definition(&model, alias.value.as_name_expr().unwrap());
+
+        let runtime = module.suite()[5].as_assign_stmt().unwrap();
+        let name = runtime.value.as_name_expr().unwrap();
+        assert!(
+            definitions_for_name(
+                &model,
+                "Entry",
+                name.into(),
+                ImportAliasResolution::ResolveAliases,
+            )
+            .is_empty()
+        );
+
+        let diagnostics = db.check_file(file);
+        let ids: Vec<_> = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.id().as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "invalid-assignment",
+                "invalid-assignment",
+                "unresolved-reference"
+            ],
+            "{diagnostics:?}",
+        );
+        Ok(())
+    }
 
     #[test]
     fn function_type() -> anyhow::Result<()> {

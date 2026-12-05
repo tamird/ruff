@@ -668,6 +668,31 @@ pub(crate) fn implicit_builtins_symbol<'db>(
         .map_or_default(|(_, symbol)| symbol)
 }
 
+/// Resolves a name from the annotation namespace supplied for this file.
+pub(crate) fn annotation_builtin<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    namespace: ProgramFile<'db>,
+    name: &str,
+) -> Option<(ScopeId<'db>, PlaceAndQualifiers<'db>)> {
+    if namespace == file {
+        return None;
+    }
+    let scope = global_scope(db, namespace);
+    let result = symbol_impl(
+        db,
+        scope,
+        None,
+        name,
+        RequiresExplicitReExport::Yes,
+        ConsideredDefinitions::EndOfScope,
+    );
+    result
+        .place
+        .is_definitely_bound()
+        .then_some((scope, result))
+}
+
 /// Returns the module scope that supplies `symbol` through implicit builtin fallback.
 ///
 /// Uses the same visibility rules as [`implicit_builtins_symbol`] so IDE definition lookup cannot
@@ -2375,7 +2400,7 @@ fn is_non_exported<'db>(
 // This will first check if the definition is using the "redundant alias" pattern like `import foo
 // as foo` or `from foo import bar as bar`. If it's not, it will check whether the symbol is being
 // exported via `__all__`.
-fn is_reexported(db: &dyn Db, definition: Definition<'_>) -> bool {
+pub(crate) fn is_reexported(db: &dyn Db, definition: Definition<'_>) -> bool {
     // This information is computed by the semantic index builder.
     if definition.is_reexported(db) {
         return true;

@@ -25,9 +25,9 @@ use ty_python_core::{
 use crate::Db;
 use crate::place::{
     ConsideredDefinitions, Definedness, Place, PlaceAndQualifiers, RequiresExplicitReExport,
-    builtins_module_scope, class_body_implicit_symbol, explicit_global_symbol, has_bound_prefix,
-    implicit_builtins_symbol, module_type_implicit_global_symbol, place_by_id, place_from_bindings,
-    place_from_bindings_with_reachability_cache, typing_extensions_symbol,
+    annotation_builtin, builtins_module_scope, class_body_implicit_symbol, explicit_global_symbol,
+    has_bound_prefix, implicit_builtins_symbol, module_type_implicit_global_symbol, place_by_id,
+    place_from_bindings, place_from_bindings_with_reachability_cache, typing_extensions_symbol,
 };
 use crate::reachability::ReachabilityEvaluationCache;
 use crate::types::{ProgramEnvironment, Type, original_class_type};
@@ -40,6 +40,7 @@ pub(crate) struct PlaceLoadResolver<'db, 'a> {
     procedure: PlaceLoadResolutionProcedure<'db, 'a>,
     env: &'a ProgramEnvironment<'db>,
     reachability_cache: Option<&'a ReachabilityEvaluationCache<'db>>,
+    annotation: Option<(ast::ExprRef<'a>, bool)>,
 }
 
 impl<'db, 'a> PlaceLoadResolver<'db, 'a> {
@@ -57,6 +58,7 @@ impl<'db, 'a> PlaceLoadResolver<'db, 'a> {
             procedure: PlaceLoadResolutionProcedure::new(db, index, scope, place_expr, mode),
             env,
             reachability_cache,
+            annotation: None,
         }
     }
 
@@ -85,7 +87,17 @@ impl<'db, 'a> PlaceLoadResolver<'db, 'a> {
             ),
             env,
             reachability_cache,
+            annotation: None,
         }
+    }
+
+    pub(crate) fn with_annotation_namespace(
+        mut self,
+        expression: ast::ExprRef<'a>,
+        type_expression: bool,
+    ) -> Self {
+        self.annotation = Some((expression, type_expression));
+        self
     }
 
     /// Resolves the loaded value, calling `visit` once per source as it is evaluated.
@@ -104,6 +116,7 @@ impl<'db, 'a> PlaceLoadResolver<'db, 'a> {
                 place: self.resolve_bindings(bindings.clone()).into(),
                 kind: PlaceLoadSourceKind::Bindings(bindings),
                 constraint_keys: &[],
+                annotation_namespace: None,
             };
             visit(&mut source);
             source.place
@@ -111,6 +124,7 @@ impl<'db, 'a> PlaceLoadResolver<'db, 'a> {
             Place::Undefined.into()
         };
         let mut deprecation_target = None;
+        let mut annotation_namespace = None;
 
         while !place.place.is_definitely_bound()
             && let Some(step) = self.procedure.next()
@@ -144,9 +158,10 @@ impl<'db, 'a> PlaceLoadResolver<'db, 'a> {
             }
 
             let mut resolved_source = ResolvedPlaceLoadSource {
-                place: self.resolve_source(&source),
+                place: self.resolve_source(&source, &mut annotation_namespace),
                 constraint_keys: self.procedure.narrowing_constraints_for(&source),
                 kind: source.kind,
+                annotation_namespace,
             };
             visit(&mut resolved_source);
             place = place.or_fall_back_to(db, self.env, || resolved_source.place);
@@ -157,11 +172,16 @@ impl<'db, 'a> PlaceLoadResolver<'db, 'a> {
             deprecation_target: deprecation_target.unwrap_or(place),
             crosses_scope_declaration: self.procedure.crosses_scope_declaration,
             constraint_keys: self.procedure.constraints,
+            used_annotation_namespace: annotation_namespace.is_some(),
         }
     }
 
     /// Evaluates one source of a place load's value without expression-specific narrowing.
-    fn resolve_source(&self, source: &PlaceLoadSource<'db>) -> PlaceAndQualifiers<'db> {
+    fn resolve_source(
+        &self,
+        source: &PlaceLoadSource<'db>,
+        annotation_namespace: &mut Option<ScopeId<'db>>,
+    ) -> PlaceAndQualifiers<'db> {
         let db = self.procedure.context.db;
         match &source.kind {
             PlaceLoadSourceKind::Bindings(bindings) => {
@@ -207,6 +227,23 @@ impl<'db, 'a> PlaceLoadResolver<'db, 'a> {
                 }
                 ImplicitPlaceLoad::Builtin(name) => {
                     let context = self.procedure.context;
+                    if let Some((expression, type_expression)) = self.annotation
+                        && let Some(namespace) = db.annotation_namespace(context.file)
+                        && (type_expression || {
+                            let module =
+                                ruff_db::parsed::parsed_module(db, context.file.python_file(db))
+                                    .load(db);
+                            context
+                                .index
+                                .annotation_parent_scope_id(&module, &expression)
+                                .is_some()
+                        })
+                        && let Some((scope, result)) =
+                            annotation_builtin(db, context.file, namespace, name)
+                    {
+                        *annotation_namespace = Some(scope);
+                        return result;
+                    }
                     if context.scope.is_global()
                         && Some(context.index.scope_id(context.scope))
                             == builtins_module_scope(db, self.env)
@@ -236,6 +273,7 @@ impl<'db, 'a> PlaceLoadResolver<'db, 'a> {
 
 /// An evaluated source of a place load's value, available for type narrowing.
 pub(crate) struct ResolvedPlaceLoadSource<'a, 'db> {
+    pub(crate) annotation_namespace: Option<ScopeId<'db>>,
     kind: PlaceLoadSourceKind<'db>,
     place: PlaceAndQualifiers<'db>,
     constraint_keys: &'a [(FileScopeId, ConstraintKey)],
@@ -265,6 +303,7 @@ impl<'db> ResolvedPlaceLoadSource<'_, 'db> {
 
 /// The combined result of resolving a place load.
 pub(crate) struct ResolvedPlaceLoad<'db> {
+    pub(crate) used_annotation_namespace: bool,
     /// The combined place after resolution.
     pub(crate) place: PlaceAndQualifiers<'db>,
     /// The result checked for deprecation, before adding implicit module globals, builtins,

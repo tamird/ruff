@@ -6,7 +6,7 @@ use ty_python_core::{
 };
 
 use crate::Db;
-use crate::place::{Place, loop_header_reachability};
+use crate::place::{Place, is_reexported, loop_header_reachability};
 use crate::place_load::{
     ImplicitPlaceLoad, PlaceLoadResolver, PlaceLoadSourceKind, ResolvedPlaceLoadSource,
 };
@@ -60,16 +60,20 @@ impl<'db> DefinitionResolution<'db> {
         bindings: BindingWithConstraintsIterator<'db, 'db>,
     ) -> Self {
         let mut resolution = Self::new();
-        resolution.add_bindings(db, bindings);
+        resolution.add_bindings(db, bindings, |_| true);
 
         resolution
     }
 
     fn add_source(&mut self, db: &'db dyn Db, resolved_source: &ResolvedPlaceLoadSource<'_, 'db>) {
         let has_definitions = match resolved_source.kind() {
-            PlaceLoadSourceKind::Bindings(bindings) => self.add_bindings(db, bindings.clone()),
+            PlaceLoadSourceKind::Bindings(bindings) => {
+                self.add_bindings(db, bindings.clone(), |_| true)
+            }
             PlaceLoadSourceKind::DefinitionsFromOwningScope { scope, id } => {
-                self.add_bindings(db, use_def_map(db, *scope).reachable_bindings(*id))
+                self.add_bindings(db, use_def_map(db, *scope).reachable_bindings(*id), |_| {
+                    true
+                })
             }
             PlaceLoadSourceKind::Implicit(ImplicitPlaceLoad::ExplicitGlobalSymbol {
                 file,
@@ -79,7 +83,11 @@ impl<'db> DefinitionResolution<'db> {
                 let Some(symbol) = place_table(db, scope).symbol_id(name) else {
                     return;
                 };
-                self.add_bindings(db, use_def_map(db, scope).reachable_symbol_bindings(symbol))
+                self.add_bindings(
+                    db,
+                    use_def_map(db, scope).reachable_symbol_bindings(symbol),
+                    |_| true,
+                )
             }
             PlaceLoadSourceKind::Implicit(ImplicitPlaceLoad::DunderClass(class_def)) => {
                 self.push_definition(db, *class_def);
@@ -88,6 +96,32 @@ impl<'db> DefinitionResolution<'db> {
                 // for its methods implicitly, so no statement binds the name `__class__` there.
                 self.identifies_all_bindings = false;
                 return;
+            }
+            PlaceLoadSourceKind::Implicit(ImplicitPlaceLoad::Builtin(name))
+                if let Some(scope) = resolved_source.annotation_namespace =>
+            {
+                let Some(symbol) = place_table(db, scope).symbol_id(name) else {
+                    return;
+                };
+                let map = use_def_map(db, scope);
+                let mut has_definitions =
+                    self.add_bindings(db, map.end_of_scope_symbol_bindings(symbol), |definition| {
+                        is_reexported(db, definition)
+                    });
+                let declarations = map.end_of_scope_symbol_declarations(symbol);
+                let constraints = declarations.reachability_constraints();
+                let predicates = declarations.predicates();
+                for declaration in declarations {
+                    if let DefinitionState::Defined(definition) = declaration.declaration
+                        && !constraints
+                            .evaluate(db, predicates, declaration.reachability_constraint)
+                            .is_always_false()
+                        && is_reexported(db, definition)
+                    {
+                        has_definitions |= self.push_definition(db, definition);
+                    }
+                }
+                has_definitions
             }
             PlaceLoadSourceKind::Implicit(_) => {
                 // If the fallback is undefined, there is no missing binding to account for.
@@ -109,6 +143,7 @@ impl<'db> DefinitionResolution<'db> {
         &mut self,
         db: &'db dyn Db,
         mut bindings: BindingWithConstraintsIterator<'db, 'db>,
+        include: impl Fn(Definition<'db>) -> bool,
     ) -> bool {
         let mut has_definitions = false;
         while let Some(binding) = bindings.next() {
@@ -117,6 +152,7 @@ impl<'db> DefinitionResolution<'db> {
                     .reachability_constraints()
                     .evaluate(db, bindings.predicates(), binding.reachability_constraint)
                     .is_always_false()
+                && include(definition)
             {
                 has_definitions |= self.push_definition(db, definition);
             }

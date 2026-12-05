@@ -13,6 +13,15 @@ pub trait Db: PythonCoreDb {
     /// Returns the program file for `file`.
     fn program_file(&self, file: File) -> ProgramFile<'_>;
 
+    /// Supplies additional names for annotations in the requesting file.
+    ///
+    /// Lexical bindings take precedence. Names that the namespace does not definitely
+    /// provide use the ordinary builtin fallback. Choose the namespace from tracked
+    /// inputs so edits invalidate memoized lookups.
+    fn annotation_namespace<'db>(&'db self, _file: ProgramFile<'db>) -> Option<ProgramFile<'db>> {
+        None
+    }
+
     /// Returns the Python version and its configuration source for `file`.
     fn python_version_with_source(&self, file: File) -> &PythonVersionWithSource;
 
@@ -78,6 +87,7 @@ pub(crate) mod tests {
         rule_selection: Arc<RuleSelection>,
         analysis_settings: Arc<AnalysisSettings>,
         open_files: rustc_hash::FxHashSet<File>,
+        annotation_namespace: Option<(File, File)>,
         program_settings: ProgramSettings,
     }
 
@@ -102,6 +112,7 @@ pub(crate) mod tests {
                 rule_selection: Arc::new(RuleSelection::from_registry(default_lint_registry())),
                 analysis_settings: AnalysisSettings::default().into(),
                 open_files: rustc_hash::FxHashSet::default(),
+                annotation_namespace: None,
                 program_settings,
             }
         }
@@ -119,6 +130,11 @@ pub(crate) mod tests {
         /// This is untracked state: open a file before running any queries.
         pub(crate) fn open_file(&mut self, file: File) {
             self.open_files.insert(file);
+        }
+
+        /// Configure the annotation namespace before inferring the requesting file.
+        pub(crate) fn set_annotation_namespace(&mut self, requester: File, namespace: File) {
+            self.annotation_namespace = Some((requester, namespace));
         }
 
         /// Takes the salsa events.
@@ -178,6 +194,14 @@ pub(crate) mod tests {
 
     #[salsa::db]
     impl Db for TestDb {
+        fn annotation_namespace<'db>(
+            &'db self,
+            file: ProgramFile<'db>,
+        ) -> Option<ProgramFile<'db>> {
+            let (requester, namespace) = self.annotation_namespace?;
+            (file.file(self) == requester).then(|| self.program_file(namespace))
+        }
+
         fn check_file(&self, file: File) -> Vec<Diagnostic> {
             if !self.should_check_file(file) {
                 return Vec::new();
