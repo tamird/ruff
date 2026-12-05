@@ -1073,7 +1073,7 @@ fn supported_body(
         } else {
             match attribute.attr.id.as_str() {
                 "get" | "items" => (KnownClass::Dict, false),
-                "pop" => (KnownClass::Dict, true),
+                "pop" | "update" => (KnownClass::Dict, true),
                 "append" => (KnownClass::List, true),
                 _ => return false,
             }
@@ -2082,7 +2082,11 @@ mod tests {
         "#};
         for (before, after, wrong) in [
             ("dict(kwargs)", "dict(kwargs)", false),
-            ("dict(kwargs)", "dict(kwargs, marker=42)", true),
+            (
+                "forwarded.pop",
+                "forwarded.update({'marker': 42})\n    forwarded.pop",
+                true,
+            ),
             ("pop('value', None)", "pop('marker', None)", true),
             ("kwargs['value']", "kwargs['marker']", true),
             ("dict(kwargs)", "dict(kwargs)", false),
