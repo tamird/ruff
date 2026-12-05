@@ -955,6 +955,23 @@ fn supported_body(
                 Some(KnownFunction::NewClass | KnownFunction::NamedTuple)
             )
     }
+    fn owned_keyword_dictionary(
+        db: &dyn Db,
+        function: FunctionType<'_>,
+        receiver: &ast::Expr,
+    ) -> bool {
+        receiver.as_name_expr().is_some_and(|name| {
+            all_reaching_bindings(db, function.program_file(db), name, |binding| {
+                matches!(
+                    binding.kind(db),
+                    DefinitionKind::Parameter(
+                        ParameterDefinitionNodeKind::VariadicKeywordParameter(_)
+                    )
+                )
+            })
+        })
+    }
+
 
     fn nonlocal_callee(db: &dyn Db, function: FunctionType<'_>, value: &ast::Expr) -> bool {
         let model = SemanticModel::new(db, function.program_file(db));
@@ -1168,16 +1185,7 @@ fn supported_body(
                     .file_scope_id(db)
                 || !(fresh_receiver(db, function, &attribute.value, class)
                     || attribute.attr.id.as_str() == "setdefault"
-                        && attribute.value.as_name_expr().is_some_and(|name| {
-                            all_reaching_bindings(db, function.program_file(db), name, |binding| {
-                                matches!(
-                                    binding.kind(db),
-                                    DefinitionKind::Parameter(
-                                        ParameterDefinitionNodeKind::VariadicKeywordParameter(_)
-                                    )
-                                )
-                            })
-                        }))
+                        && owned_keyword_dictionary(db, function, &attribute.value))
             {
                 return false;
             }
@@ -1428,7 +1436,16 @@ fn supported_body(
                     && statements(db, function, domain, locals, callees, &statement.orelse)
             }
             ast::Stmt::Assign(assignment) => {
-                let [ast::Expr::Name(name)] = assignment.targets.as_slice() else {
+                let [target] = assignment.targets.as_slice() else {
+                    return false;
+                };
+                if let ast::Expr::Subscript(subscript) = target {
+                    return (owned_keyword_dictionary(db, function, &subscript.value)
+                        || fresh_receiver(db, function, &subscript.value, KnownClass::Dict))
+                        && supported(&subscript.slice)
+                        && supported(&assignment.value);
+                }
+                let ast::Expr::Name(name) = target else {
                     return false;
                 };
                 if let Some(annotation) =
@@ -2184,6 +2201,11 @@ mod tests {
                 "forwarded = dict(kwargs)",
                 "kwargs.setdefault('marker', 42)\n    forwarded = dict(kwargs)",
                 false,
+            ),
+            (
+                "forwarded = dict(kwargs)",
+                "kwargs['marker'] = 42\n    forwarded = dict(kwargs)",
+                true,
             ),
             ("dict(kwargs)", "dict(kwargs)", false),
         ] {
