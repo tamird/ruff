@@ -1,16 +1,20 @@
 //! Bounded projections of correlated constraint solutions.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::ops::ControlFlow;
 
 use super::{
-    CandidateSearch, CandidateSolutions, CandidateTypeVarSolution, ConstraintSet,
-    ConstructionBudget, PathBoundSolution, ReportDiagnostics, SolutionCache, SolutionContext,
-    Solutions, TypeVarSolution, UnspecializedTypeVarPolicy,
+    ALWAYS_FALSE, ALWAYS_TRUE, CandidateSearch, CandidateSolutions, CandidateTypeVarSolution,
+    ConstraintId, ConstraintProvenance, ConstraintSet, ConstructionBudget, PathBoundSolution,
+    ReportDiagnostics, SolutionCache, SolutionContext, SolutionLimits, Solutions, TypeVarSolution,
+    UnspecializedTypeVarPolicy,
 };
 use crate::types::typevar::TypeVarSet;
-use crate::types::{Type, TypeVarVariance};
+use crate::types::{
+    ApplySpecialization, ApplyTypeMappingVisitor, GenericContext, Type, TypeContext, TypeMapping,
+    TypeVarVariance,
+};
 use crate::{Db, Program, ProgramEnvironment};
-
 /// Identifies a bounded projection within a single constraint set builder.
 ///
 /// The same diagram can yield different candidate paths depending on the source order
@@ -25,12 +29,19 @@ pub(super) struct ProjectionKey<'db> {
     diagnostics: ReportDiagnostics,
 }
 
+#[derive(Debug)]
+pub(super) struct CachedProjection<'db> {
+    key: ProjectionKey<'db>,
+    candidates: CandidateSolutions<'db>,
+    remaining: SolutionLimits<'static>,
+}
+
 /// Limits for one projection, including preprocessing, path collection, and its result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SolutionBudget {
     /// Satisfied paths collected before per-variable solution selection can reject them.
     pub(crate) paths: usize,
-    /// Interior and terminal visits, shared by preprocessing and path collection.
+    /// Interior and terminal visits, shared by preprocessing, path collection, and validation.
     pub(crate) visits: usize,
     /// Set-theoretic terms contributed to the result, including terms exposed by aliases.
     /// Also bounds storage when retaining alternatives.
@@ -45,6 +56,29 @@ impl Default for SolutionBudget {
             paths: 4_096,
             visits: 32_768,
             type_terms: 8_192,
+        }
+    }
+}
+
+/// Work shared by collection and every witness completion for one inference request.
+pub(crate) struct ProjectionBudget {
+    limits: SolutionLimits<'static>,
+    types: ProjectionTypeBudget,
+}
+
+impl ProjectionBudget {
+    #[cfg(test)]
+    pub(crate) fn remaining_visits(&self) -> usize {
+        self.limits
+            .traversal
+            .expect("bounded projection")
+            .remaining_visits
+    }
+
+    pub(crate) fn new(budget: SolutionBudget) -> Self {
+        Self {
+            limits: SolutionLimits::bounded(budget, &ConstructionBudget::Unlimited),
+            types: ProjectionTypeBudget::new(budget.type_terms),
         }
     }
 }
@@ -84,6 +118,14 @@ impl ProjectionTypeBudget {
         Self { remaining }
     }
 
+    pub(crate) fn charge_items(&mut self, count: usize) -> Result<(), ProjectionError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(count)
+            .ok_or(ProjectionError::TypeBudgetExceeded)?;
+        Ok(())
+    }
+
     /// Charges the set-theoretic terms that a type constructor may flatten or inspect. Aliases
     /// are included so a large union cannot evade the limit by being hidden behind a name.
     pub(crate) fn charge_type<'db>(
@@ -100,10 +142,7 @@ impl ProjectionTypeBudget {
         ty: Type<'db>,
         seen_aliases: &mut FxHashSet<Type<'db>>,
     ) -> Result<(), ProjectionError> {
-        self.remaining = self
-            .remaining
-            .checked_sub(1)
-            .ok_or(ProjectionError::TypeBudgetExceeded)?;
+        self.charge_items(1)?;
         match ty {
             Type::Union(union) => {
                 for element in union.elements(db) {
@@ -128,28 +167,52 @@ impl ProjectionTypeBudget {
 }
 
 impl<'db> CandidateSolutions<'db> {
-    pub(super) fn solve_with_budget(
+    pub(super) fn solve_with_limits(
         &self,
         db: &'db dyn Db,
-        budget: SolutionBudget,
+        env: &ProgramEnvironment<'db>,
+        limits: &mut SolutionContext<'_, 'db>,
+        type_budget: &mut ProjectionTypeBudget,
         choose: impl FnMut(
             TypeVarVariance,
             &CandidateTypeVarSolution<'db>,
         ) -> Result<PathBoundSolution<'db>, ProjectionError>,
     ) -> Result<Solutions<'db>, ProjectionError> {
-        let mut type_budget = ProjectionTypeBudget::new(budget.type_terms);
-        self.try_solve_with(choose, |solution| {
-            for violation in solution.violations() {
-                for evidence in violation.evidence_types() {
-                    type_budget.charge_type(db, *evidence)?;
+        match self.try_solve_with(
+            db,
+            env,
+            limits,
+            type_budget,
+            choose,
+            |solution, type_budget| {
+                let mut charge = || {
+                    for violation in solution.violations() {
+                        for evidence in violation.evidence_types() {
+                            type_budget.charge_type(db, *evidence)?;
+                        }
+                    }
+                    for binding in &solution.solved_typevars {
+                        type_budget.charge_type(db, binding.solution)?;
+                    }
+                    Ok(())
+                };
+                match charge() {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(error) => ControlFlow::Break(error),
                 }
-            }
-            for binding in &solution.solved_typevars {
-                type_budget.charge_type(db, binding.solution)?;
-            }
-            Ok(())
-        })
+            },
+        ) {
+            ControlFlow::Continue(solutions) => Ok(solutions),
+            ControlFlow::Break(error) => Err(error),
+        }
     }
+}
+
+/// The variable domain and candidate bindings for one specialization search.
+pub(crate) struct SpecializationCandidates<'a, 'db> {
+    pub(crate) inferable: TypeVarSet<'db>,
+    pub(crate) fixed: &'a [TypeVarSolution<'db>],
+    pub(crate) fallback: Vec<TypeVarSolution<'db>>,
 }
 
 impl<'db> ConstraintSet<'db, '_> {
@@ -189,44 +252,6 @@ impl<'db> ConstraintSet<'db, '_> {
         )
     }
 
-    /// Computes solutions using a caller-provided selector within the given projection budget.
-    ///
-    /// The selector receives the typevar's variance and explicit lower and upper bounds. Its
-    /// outcome distinguishes missing evidence, invalid paths, and exhausted solution budgets.
-    /// The caller is responsible for combining the resulting paths (typically via union).
-    /// Constraints on non-inferable typevars are not necessarily retained in the solutions.
-    /// The selector must preserve the typevar's declared bound: path validation does not
-    /// revalidate an arbitrary type selected afterward.
-    ///
-    /// Per-variable budget exhaustion preserves available fallback bindings and marks the path
-    /// family as [`SolutionPaths::BudgetExceeded`](super::SolutionPaths::BudgetExceeded).
-    /// Exhausting a limit in the supplied [`SolutionBudget`] instead returns an error without a
-    /// partial path family.
-    pub(crate) fn solutions_with(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        inferable: TypeVarSet<'db>,
-        budget: SolutionBudget,
-        report_diagnostics: ReportDiagnostics,
-        mut choose: impl FnMut(
-            TypeVarVariance,
-            &CandidateTypeVarSolution<'db>,
-        ) -> PathBoundSolution<'db>,
-    ) -> Result<Solutions<'db>, ProjectionError> {
-        self.try_solutions_with(
-            db,
-            env,
-            inferable,
-            budget,
-            &ConstructionBudget::Unlimited,
-            &SolutionCache::default(),
-            report_diagnostics,
-            |variance, bounds| Ok(choose(variance, bounds)),
-        )
-    }
-
-    #[expect(clippy::too_many_arguments)]
     fn try_solutions_with(
         self,
         db: &'db dyn Db,
@@ -241,25 +266,16 @@ impl<'db> ConstraintSet<'db, '_> {
             &CandidateTypeVarSolution<'db>,
         ) -> Result<PathBoundSolution<'db>, ProjectionError>,
     ) -> Result<Solutions<'db>, ProjectionError> {
+        let mut limits = SolutionContext::bounded(budget, construction, cache);
         let diagram = self.diagram()?;
-        let collect = || {
-            CandidateSolutions::compute(
-                db,
-                env,
-                self,
-                inferable,
-                SolutionContext::bounded(budget, construction, cache),
-                UnspecializedTypeVarPolicy::Ignore,
-                CandidateSearch::All(report_diagnostics),
-            )
-        };
-        if diagram.node.is_terminal() {
-            return collect()?.solve_with_budget(db, budget, choose);
+        let mut type_budget = ProjectionTypeBudget::new(budget.type_terms);
+        let search = CandidateSearch::All(report_diagnostics);
+        if !matches!(construction, ConstructionBudget::Unlimited) || diagram.node.is_terminal() {
+            let candidates =
+                self.path_bounds_with_limits(db, env, inferable, &mut limits, search)?;
+            return candidates.solve_with_limits(db, env, &mut limits, &mut type_budget, choose);
         }
 
-        // For a single argument, preliminary inference, the call-wide solve and
-        // diagnostic recovery can all project the same constraints. Only reuse
-        // the raw paths: each solve has its own selector and type-term budget.
         let key = ProjectionKey {
             program: env.program(db),
             node: diagram.node,
@@ -268,14 +284,351 @@ impl<'db> ConstraintSet<'db, '_> {
             budget,
             diagnostics: report_diagnostics,
         };
-        let last = diagram.builder.storage.borrow_mut().last_projection.take();
-        let projection = match last {
-            Some(previous) if previous.0 == key => previous,
-            _ => Box::new((key, collect()?)),
+        let previous = diagram.builder.storage.borrow_mut().last_projection.take();
+        let projection = match previous {
+            Some(previous) if previous.key == key => previous,
+            _ => {
+                let mut remaining =
+                    SolutionContext::bounded(budget, &ConstructionBudget::Unlimited, cache);
+                let candidates =
+                    self.path_bounds_with_limits(db, env, inferable, &mut remaining, search)?;
+                Box::new(CachedProjection {
+                    key,
+                    candidates,
+                    remaining: remaining.limits,
+                })
+            }
         };
-        let result = projection.1.solve_with_budget(db, budget, choose);
+        // Charge witness selection as if the raw path collection had just run.
+        let mut remaining = SolutionContext {
+            limits: projection.remaining,
+            cache,
+        };
+        let result = projection.candidates.solve_with_limits(
+            db,
+            env,
+            &mut remaining,
+            &mut type_budget,
+            choose,
+        );
         diagram.builder.storage.borrow_mut().last_projection = Some(projection);
         result
+    }
+
+    pub(super) fn bounded_path_bounds(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        inferable: TypeVarSet<'db>,
+        budget: SolutionBudget,
+        search: CandidateSearch,
+    ) -> Result<(CandidateSolutions<'db>, SolutionLimits<'static>), ProjectionError> {
+        let cache = SolutionCache::default();
+        let mut limits = SolutionContext::bounded(budget, &ConstructionBudget::Unlimited, &cache);
+        let paths = self.path_bounds_with_limits(db, env, inferable, &mut limits, search)?;
+        Ok((paths, limits.limits))
+    }
+
+    fn path_bounds_with_limits(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        inferable: TypeVarSet<'db>,
+        limits: &mut SolutionContext<'_, 'db>,
+        search: CandidateSearch,
+    ) -> Result<CandidateSolutions<'db>, ProjectionError> {
+        CandidateSolutions::compute_with_limits(
+            db,
+            env,
+            self,
+            inferable,
+            limits,
+            UnspecializedTypeVarPolicy::Ignore,
+            search,
+        )
+    }
+
+    /// Projects a solution into a specialization and proves it against the complete relation.
+    /// Unspecialized variables stay rigid. Path discovery and proof share one traversal budget;
+    /// the projection callback charges its constructed result against the shared type budget.
+    /// An unproved witness or exhausted search is incomplete. `None` proves the relation
+    /// unsatisfiable.
+    pub(crate) fn find_verified_specialization(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        candidates: SpecializationCandidates<'_, 'db>,
+        resources: &mut ProjectionBudget,
+        mut project: impl FnMut(
+            &[TypeVarSolution<'db>],
+            &mut ProjectionTypeBudget,
+        ) -> Result<Option<Vec<TypeVarSolution<'db>>>, ProjectionError>,
+    ) -> Result<Option<Vec<TypeVarSolution<'db>>>, ProjectionError> {
+        let SpecializationCandidates {
+            inferable,
+            fixed,
+            fallback,
+        } = candidates;
+        let ProjectionBudget {
+            limits: saved_limits,
+            types: type_budget,
+        } = resources;
+        let cache = SolutionCache::default();
+        let mut context = SolutionContext {
+            limits: *saved_limits,
+            cache: &cache,
+        };
+        let mut search = |limits: &mut SolutionContext<'_, 'db>| {
+            // Selected caller bindings constrain discovery as well as the final proof.
+            // Without these bounds, dropping a selected variable from `inferable` would
+            // make its original relation rigid before its selected value was applied.
+            let mut selected = self;
+            let build = self
+                .diagram()?
+                .builder
+                .with_budget(limits.limits.construction);
+            for binding in fixed {
+                type_budget.charge_type(db, binding.solution)?;
+                match limits.limits.visit_node() {
+                    ControlFlow::Continue(()) => {}
+                    ControlFlow::Break(error) => return Err(error),
+                }
+                selected.intersect(
+                    db,
+                    build,
+                    Self::constrain_typevar_equivalence_bound(
+                        db,
+                        env,
+                        build,
+                        ConstraintProvenance::INFERRED,
+                        TypeVarSet::All,
+                        binding.bound_typevar,
+                        binding.solution,
+                    ),
+                );
+            }
+            let inferable = inferable.merge(
+                db,
+                TypeVarSet::from_typevars(db, fixed.iter().map(|binding| binding.bound_typevar)),
+            );
+            let path_bounds = selected.path_bounds_with_limits(
+                db,
+                env,
+                inferable,
+                limits,
+                CandidateSearch::All(ReportDiagnostics::No),
+            )?;
+            let (inferable, paths, incomplete) = match path_bounds {
+                CandidateSolutions::Unsatisfiable => return Ok(None),
+                CandidateSolutions::Unconstrained => {
+                    return Err(ProjectionError::IncompleteSolution);
+                }
+                CandidateSolutions::Constrained {
+                    inferable,
+                    paths,
+                    incomplete,
+                } => (inferable, paths, incomplete),
+            };
+            if incomplete {
+                return Err(ProjectionError::IncompleteSolution);
+            }
+
+            let verify = |bindings: &[TypeVarSolution<'db>],
+                          limits: &mut SolutionContext<'_, 'db>,
+                          type_budget: &mut ProjectionTypeBudget| {
+                for binding in bindings {
+                    if let Err(error) = type_budget.charge_type(db, binding.solution) {
+                        return ControlFlow::Break(error);
+                    }
+                }
+                self.prove_specialization(db, env, bindings, limits, type_budget)
+            };
+
+            for path in paths {
+                let solution = CandidateSolutions::solve_path_with(
+                    db,
+                    env,
+                    inferable,
+                    &path,
+                    limits,
+                    type_budget,
+                    &mut |_, bound| {
+                        CandidateSolutions::try_solve_with_preference(db, env, build, bound, true)
+                    },
+                );
+                let Some((solution, incomplete)) = (match solution {
+                    ControlFlow::Continue(solution) => solution,
+                    ControlFlow::Break(error) => return Err(error),
+                }) else {
+                    continue;
+                };
+                if incomplete {
+                    return Err(ProjectionError::IncompleteSolution);
+                }
+                if !solution.is_valid() {
+                    continue;
+                }
+                let Some(bindings) = project(&solution.solved_typevars, type_budget)? else {
+                    continue;
+                };
+                match verify(&bindings, limits, type_budget) {
+                    ControlFlow::Continue(true) => return Ok(Some(bindings)),
+                    ControlFlow::Continue(false) => {}
+                    ControlFlow::Break(error) => return Err(error),
+                }
+            }
+            match verify(&fallback, limits, type_budget) {
+                ControlFlow::Continue(true) => Ok(Some(fallback)),
+                ControlFlow::Continue(false) => Err(ProjectionError::IncompleteSolution),
+                ControlFlow::Break(error) => Err(error),
+            }
+        };
+        let result = search(&mut context);
+        *saved_limits = context.limits;
+        result
+    }
+
+    /// Proves a sufficient condition for a specialization directly on the original decision
+    /// graph. The traversal budget bounds original node visits and the number of mapped atoms.
+    /// Mapping uses ordinary type relation evaluation. Each mapped result is inspected only at
+    /// its root; unresolved correlations and quantified atoms remain unproved.
+    fn prove_specialization(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        bindings: &[TypeVarSolution<'db>],
+        limits: &mut SolutionContext<'_, 'db>,
+        type_budget: &mut ProjectionTypeBudget,
+    ) -> ControlFlow<ProjectionError, bool> {
+        let diagram = super::continue_if_ok(self.diagram())?;
+        let context = GenericContext::from_typevar_instances(
+            db,
+            env,
+            bindings.iter().map(|binding| binding.bound_typevar),
+        );
+        let types: Vec<_> = bindings.iter().map(|binding| binding.solution).collect();
+        let mapping = TypeMapping::ApplySpecialization(ApplySpecialization::Partial {
+            generic_context: context,
+            types: &types,
+        });
+        let visitor = ApplyTypeMappingVisitor::new(env);
+        let mut proven = FxHashMap::from_iter([(ALWAYS_TRUE, true), (ALWAYS_FALSE, false)]);
+        let mut atomic_proofs: FxHashMap<(ConstraintId, bool), bool> = FxHashMap::default();
+        let mut pending = vec![(diagram.node, false)];
+        while let Some((node, expanded)) = pending.pop() {
+            if proven.contains_key(&node) {
+                continue;
+            }
+            let interior = diagram.builder.storage.borrow().interior_node_data(node);
+            if !expanded {
+                limits.limits.visit_node()?;
+                pending.push((node, true));
+                pending.extend(
+                    [interior.if_false, interior.if_true, interior.if_uncertain]
+                        .into_iter()
+                        .map(|child| (child, false)),
+                );
+                continue;
+            }
+            let holds = if proven[&interior.if_uncertain] {
+                true
+            } else {
+                match (proven[&interior.if_true], proven[&interior.if_false]) {
+                    (true, true) => true,
+                    (false, false) => false,
+                    (true, false) | (false, true) => {
+                        // The chosen child suffices only if the opposite condition is impossible.
+                        let value = proven[&interior.if_true];
+                        match atomic_proofs.entry((interior.constraint, value)) {
+                            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                let Some(atomic) = diagram
+                                    .builder
+                                    .storage
+                                    .borrow()
+                                    .constraint_data(interior.constraint)
+                                    .as_atomic()
+                                else {
+                                    proven.insert(node, false);
+                                    continue;
+                                };
+                                for ty in atomic.types() {
+                                    if let Err(error) = type_budget.charge_type(db, ty) {
+                                        return ControlFlow::Break(error);
+                                    }
+                                }
+                                let mapped =
+                                    atomic.mapped(db, &mapping, TypeContext::default(), &visitor);
+                                *entry.insert(mapped.proves_value_from_root(db, env, value))
+                            }
+                        }
+                    }
+                }
+            };
+            proven.insert(node, holds);
+        }
+        ControlFlow::Continue(proven[&diagram.node])
+    }
+
+    /// Computes solutions using a caller-provided selector within the given projection budget.
+    ///
+    /// The selector receives the typevar's variance and explicit lower and upper bounds. Its
+    /// outcome distinguishes missing evidence, invalid paths, and exhausted solution budgets.
+    /// The caller is responsible for combining the resulting paths (typically via union).
+    /// Constraints on non-inferable typevars are not necessarily retained in the solutions.
+    /// The selector must preserve the typevar's declared bound: path validation does not
+    /// revalidate an arbitrary type selected afterward.
+    ///
+    /// Per-variable or hidden-witness type-budget exhaustion marks the path family as
+    /// [`SolutionPaths::Incomplete`](super::SolutionPaths::Incomplete). Paths with a scoped
+    /// witness discard bindings that could not be validated; other paths retain fallback
+    /// bindings. Exhausting the traversal, path, or exported-type budget returns an error.
+    pub(crate) fn solutions_with(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        inferable: TypeVarSet<'db>,
+        budget: SolutionBudget,
+        report_diagnostics: ReportDiagnostics,
+        mut choose: impl FnMut(
+            TypeVarVariance,
+            &CandidateTypeVarSolution<'db>,
+        ) -> PathBoundSolution<'db>,
+    ) -> Result<Solutions<'db>, ProjectionError> {
+        self.solutions_with_shared_budget(
+            db,
+            env,
+            inferable,
+            &mut ProjectionBudget::new(budget),
+            report_diagnostics,
+            choose,
+        )
+    }
+
+    pub(crate) fn solutions_with_shared_budget(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        inferable: TypeVarSet<'db>,
+        resources: &mut ProjectionBudget,
+        report_diagnostics: ReportDiagnostics,
+        choose: impl FnMut(TypeVarVariance, &CandidateTypeVarSolution<'db>) -> PathBoundSolution<'db>,
+    ) -> Result<Solutions<'db>, ProjectionError> {
+        let ProjectionBudget {
+            limits: saved_limits,
+            types: type_budget,
+        } = resources;
+        let path_bounds = self.path_bounds_with_limits(
+            db,
+            env,
+            inferable,
+            limits,
+            CandidateSearch::All(report_diagnostics),
+        )?;
+        let mut choose = choose;
+        path_bounds.solve_with_limits(db, env, limits, type_budget, |variance, bound| {
+            Ok(choose(variance, bound))
+        })
     }
 
     /// Folds complete, correlated solutions without first allocating every solved path.
@@ -307,22 +660,24 @@ impl<'db> ConstraintSet<'db, '_> {
             &mut ProjectionTypeBudget,
         ) -> Result<T, ProjectionError>,
     ) -> Result<SolutionProjection<T>, ProjectionError> {
-        let path_bounds = CandidateSolutions::compute(
+        let (path_bounds, limits) = self.bounded_path_bounds(
             db,
             env,
-            self,
             inferable,
-            SolutionContext::bounded(
-                budget,
-                &ConstructionBudget::Unlimited,
-                &SolutionCache::default(),
-            ),
-            UnspecializedTypeVarPolicy::Ignore,
+            budget,
             // The fold consumes only valid solutions and never exposes violations.
             CandidateSearch::All(ReportDiagnostics::No),
         )?;
 
+        let cache = SolutionCache::default();
+        let mut limits = SolutionContext {
+            limits,
+            cache: &cache,
+        };
         path_bounds.try_fold_with(
+            db,
+            env,
+            &mut limits,
             choose,
             initial,
             &mut ProjectionTypeBudget::new(budget.type_terms),
@@ -332,8 +687,12 @@ impl<'db> ConstraintSet<'db, '_> {
 }
 
 impl<'db> CandidateSolutions<'db> {
+    #[expect(clippy::too_many_arguments)]
     fn try_fold_with<T>(
         &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        limits: &mut SolutionContext<'_, 'db>,
         mut choose: impl FnMut(
             TypeVarVariance,
             &CandidateTypeVarSolution<'db>,
@@ -346,19 +705,35 @@ impl<'db> CandidateSolutions<'db> {
             &mut ProjectionTypeBudget,
         ) -> Result<T, ProjectionError>,
     ) -> Result<SolutionProjection<T>, ProjectionError> {
-        let candidates = match self {
+        let (inferable, candidates) = match self {
             Self::Unsatisfiable => return Ok(SolutionProjection::Unsatisfiable),
             Self::Unconstrained => return Ok(SolutionProjection::Unconstrained),
-            Self::Constrained(candidates) => candidates,
+            Self::Constrained {
+                inferable,
+                paths,
+                incomplete,
+            } => {
+                if *incomplete {
+                    return Err(ProjectionError::IncompleteSolution);
+                }
+                (*inferable, paths)
+            }
         };
 
         let mut retained = false;
         for candidate in candidates {
-            let Some((solution, incomplete)) =
-                Self::solve_path_with(candidate, &mut |variance, bounds| {
-                    Ok(choose(variance, bounds))
-                })?
-            else {
+            let Some((solution, incomplete)) = (match Self::solve_path_with(
+                db,
+                env,
+                inferable,
+                candidate,
+                limits,
+                budget,
+                &mut |variance, bound| Ok(choose(variance, bound)),
+            ) {
+                ControlFlow::Continue(solution) => solution,
+                ControlFlow::Break(error) => return Err(error),
+            }) else {
                 continue;
             };
             if !solution.is_valid() {
