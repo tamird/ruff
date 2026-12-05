@@ -78,6 +78,70 @@ pub fn check_overload_body<'db>(
     Ok(diagnostics)
 }
 
+/// Check an ordinary one-argument function under a concrete incoming argument type.
+/// This leaves its public signature and ordinary body inference intact.
+pub fn check_fixed_function_body<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    argument: Type<'db>,
+) -> Result<TypeCheckDiagnostics, BodyDomainError> {
+    let ([], Some(implementation)) = function.overloads_and_implementation(db) else {
+        return Err(BodyDomainError::Unsupported);
+    };
+    let definition = implementation.definition(db);
+    if !definition.file_scope(db).is_global() {
+        return Err(BodyDomainError::Unsupported);
+    }
+    let file = definition.program_file(db);
+    let env = ProgramEnvironment::from_file(file);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let scope = implementation.body_scope(db);
+    let node = scope.node(db).expect_function().node(&module);
+    if node.is_async || !node.decorator_list.is_empty() {
+        return Err(BodyDomainError::Unsupported);
+    }
+    let signature = implementation.raw_signature(db, ReturnCallableTypeVarScope::Lexical);
+    let Ok(parameter) = signature.parameters().iter().exactly_one() else {
+        return Err(BodyDomainError::Unsupported);
+    };
+    if !signature.is_non_generic()
+        || !parameter.is_positional()
+        || argument.is_never()
+        || argument.has_indeterminate_inference(db, &env)
+    {
+        return Err(BodyDomainError::Unsupported);
+    }
+    if !argument.is_assignable_to(db, &env, parameter.annotated_type()) {
+        return Err(BodyDomainError::Inconsistent);
+    }
+    let parameter = parameter.definition().ok_or(BodyDomainError::Unsupported)?;
+    let parameters: Box<[_]> = Box::new([(parameter, argument)]);
+    if !supported_body(db, function, node, &signature, &parameters, None) {
+        return Err(BodyDomainError::Unsupported);
+    }
+    let domain = FunctionBodyDomain::new(
+        db,
+        implementation,
+        None,
+        parameters,
+        None,
+        signature.return_ty,
+        None,
+    );
+    if !supported_body(db, function, node, &signature, domain.parameters(db), Some(domain)) {
+        return Err(BodyDomainError::Unsupported);
+    }
+    let inference = infer_body_scope(db, domain);
+    if inference.fallback_type().is_some() {
+        return Err(BodyDomainError::Unsupported);
+    }
+    let mut diagnostics = TypeCheckDiagnostics::default();
+    if let Some(inferred) = inference.diagnostics() {
+        diagnostics.extend(inferred);
+    }
+    Ok(diagnostics)
+}
+
 /// Analysis of all declared call domains of one source implementation.
 ///
 /// Complete families can supply the implementation's body facts without joining correlated
@@ -282,7 +346,7 @@ pub(crate) struct FunctionBodyDomain<'db> {
     #[returns(copy)]
     pub(super) implementation: OverloadLiteral<'db>,
     #[returns(copy)]
-    pub(super) overload: OverloadLiteral<'db>,
+    pub(super) overload: Option<OverloadLiteral<'db>>,
     #[returns(ref)]
     parameters: Box<[(Definition<'db>, Type<'db>)]>,
     #[returns(copy)]
@@ -486,7 +550,7 @@ fn prepare_body_domain<'db>(
     let domain = FunctionBodyDomain::new(
         db,
         implementation,
-        overload,
+        Some(overload),
         parameters,
         keyword_tail,
         overload_signature.return_ty,
@@ -1469,6 +1533,39 @@ mod tests {
             |domain| infer_body_scope(db, domain),
         );
         inference.expression_type(value)
+    }
+
+    #[test]
+    fn fixed_body_entries_are_isolated() -> anyhow::Result<()> {
+        let mut db = setup_db();
+        db.write_file("/src/body.py", indoc::indoc! {r#"
+            from typing import Any
+
+            class Attributes:
+                actual: int = 1
+
+            class Context:
+                attrs: Attributes = Attributes()
+
+            valid = Context()
+            invalid = 1
+
+            def f(ctx: Any) -> int:
+                return ctx.attrs.actual
+        "#})?;
+        let function = function(&db);
+        let symbol = |name| {
+            crate::place::global_symbol(&db, function.program_file(&db), name)
+                .place
+                .expect_type()
+        };
+        let invalid = check_fixed_function_body(&db, function, symbol("invalid")).unwrap();
+        assert!(invalid.diagnostics().iter().any(|diagnostic| diagnostic.id().as_str() == "missing-attribute"));
+        let valid = check_fixed_function_body(&db, function, symbol("valid")).unwrap();
+        assert!(valid.diagnostics().is_empty(), "{valid:#?}");
+        let ordinary = infer_complete_scope_types(&db, function.literal(&db).last_definition.body_scope(&db));
+        assert!(ordinary.diagnostics().is_none_or(TypeCheckDiagnostics::is_empty));
+        Ok(())
     }
 
     #[test]

@@ -438,8 +438,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         } else {
             None
         };
-        let return_location = if let Some(domain) = self.context.body_domain {
-            let overload = domain.overload(db);
+        let return_location = if let Some(overload) = self.context.body_domain.and_then(|domain| domain.overload(db)) {
             let file = overload.definition(db).program_file(db);
             let module = parsed_module(db, file.python_file(db)).load(db);
             let declaration = overload
