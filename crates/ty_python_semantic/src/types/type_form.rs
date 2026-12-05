@@ -27,18 +27,26 @@ impl<'db> TypeFormType<'db> {
 }
 
 impl<'db> Type<'db> {
+    pub(crate) fn project_type_form(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Type<'db> {
+        self.try_project_type_form(db, env).unwrap_or(self)
+    }
+
     /// Projects type-form values to the static types that they represent.
     ///
     /// This projects `TypeForm[T]` to `T` and runtime class forms to their instance types. It also
     /// recursively projects type aliases, unions, positive intersection elements, and type-variable
     /// bounds or constraints, using cycle detection for recursive types. Union and intersection
     /// elements that do not represent type forms are ignored, as are negative intersection
-    /// elements. If no type-form component can be projected, this returns the original type.
-    pub(crate) fn project_type_form(
+    /// elements. Returns `None` if no component of the value represents a type form.
+    pub fn try_project_type_form(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-    ) -> Type<'db> {
+    ) -> Option<Type<'db>> {
         struct TypeFormArgument;
         type TypeFormArgumentVisitor<'db> =
             CycleDetector<'db, TypeFormArgument, Type<'db>, Option<Type<'db>>, 3>;
@@ -93,7 +101,7 @@ impl<'db> Type<'db> {
             }
         }
 
-        project(db, env, self, &TypeFormArgumentVisitor::default()).unwrap_or(self)
+        project(db, env, self, &TypeFormArgumentVisitor::default())
     }
 }
 
