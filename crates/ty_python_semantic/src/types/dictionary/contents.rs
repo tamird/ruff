@@ -2953,22 +2953,29 @@ fn checked_keyword_field_factory<'db>(
     scope: ScopeId<'db>,
     call: &ast::ExprCall,
     inference: &StatementInference<'db>,
-) -> Option<Definition<'db>> {
-    let callee @ Type::FunctionLiteral(_) = inference.try_expression_type(&call.func)? else {
-        return None;
-    };
+) -> Option<()> {
+    let callee = inference.try_expression_type(&call.func)?;
     let env = ProgramEnvironment::from_scope(scope);
     let bindings = callee.bindings(db, &env);
-    let callable = bindings.single_element()?;
-    if callable.bound_type.is_some() {
-        return None;
-    }
-    let [binding] = callable.overloads() else {
-        return None;
-    };
-    let declaration = binding.signature.definition()?;
-    if !db.provided_keyword_field_factory(declaration) {
-        return None;
+    match callee {
+        Type::FunctionLiteral(_) => {
+            let callable = bindings.single_element()?;
+            if callable.bound_type.is_some() {
+                return None;
+            }
+            let [binding] = callable.overloads() else {
+                return None;
+            };
+            if !db.provided_keyword_field_factory(binding.signature.definition()?) {
+                return None;
+            }
+        }
+        Type::ClassLiteral(_) => {
+            if !db.provided_keyword_field_constructor(&env, callee) {
+                return None;
+            }
+        }
+        _ => return None,
     }
     let arguments = CallArguments::from_arguments_typed(&call.arguments, |expression| {
         inference.try_expression_type(expression)
@@ -2977,7 +2984,7 @@ fn checked_keyword_field_factory<'db>(
     let [binding] = matched.single_element()?.overloads() else {
         return None;
     };
-    binding.errors().is_empty().then_some(declaration)
+    binding.errors().is_empty().then_some(())
 }
 
 /// A callback can capture the name of a dictionary before the dictionary exists. When a call

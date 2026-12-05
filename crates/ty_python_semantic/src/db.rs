@@ -289,6 +289,16 @@ pub trait Db: PythonCoreDb {
         false
     }
 
+    /// Whether a synthesized class constructor satisfies the same readonly keyword
+    /// storage contract as [`Db::provided_keyword_field_factory`].
+    fn provided_keyword_field_constructor<'db>(
+        &'db self,
+        _env: &crate::ProgramEnvironment<'db>,
+        _class: crate::types::Type<'db>,
+    ) -> bool {
+        false
+    }
+
     /// Whether a supplied function preserves a parameter's outer container contents.
     ///
     /// The declaration must neither change the container's key/value associations nor retain
