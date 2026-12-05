@@ -27,7 +27,7 @@ rust_crate(
     ],
     unit_test = True,
     test_deps = ["//crates/ruff_db:ruff_db", "//crates/ty_test:ty_test", "//crates/ty_vendored:ty_vendored"],
-    test_data = glob(["src/**/snapshots/**"]),
+    test_data = glob(["src/**/snapshots/**"], allow_empty = True),
     compile_data = glob(["resources/lint_docs/*.md", "resources/removed_lint_docs/*.md"]),
 )
 
