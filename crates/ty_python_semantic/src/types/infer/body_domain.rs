@@ -11,7 +11,7 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::ast_ids::HasScopedUseId;
 use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
 use ty_python_core::scope::{NodeWithScopeKind, ScopeId};
-use ty_python_core::semantic_index;
+use ty_python_core::{ProgramFile, semantic_index};
 use ty_python_core::statement::StatementInner;
 
 use super::{
@@ -875,6 +875,27 @@ fn supported_body(
     entries: &[(Definition<'_>, Type<'_>)],
     domain: Option<FunctionBodyDomain<'_>>,
 ) -> bool {
+    fn all_reaching_bindings<'db>(
+        db: &'db dyn Db,
+        file: ProgramFile<'db>,
+        name: &ast::ExprName,
+        mut accepts: impl FnMut(Definition<'db>) -> bool,
+    ) -> bool {
+        let index = semantic_index(db, file);
+        let scope = index.scope_id(index.expression_scope_id(&ast::ExprRef::Name(name)));
+        let mut bindings = index
+            .use_def_map(scope.file_scope_id(db))
+            .bindings_at_use(name.scoped_use_id(db, file))
+            .peekable();
+        bindings.peek().is_some()
+            && bindings.all(|binding| {
+                binding
+                    .binding
+                    .definition()
+                    .is_some_and(|definition| definition.scope(db) == scope && accepts(definition))
+            })
+    }
+
     fn all_reaching_assignments(
         db: &dyn Db,
         function: FunctionType<'_>,
@@ -882,38 +903,25 @@ fn supported_body(
         mut accepts: impl FnMut(&ast::Expr) -> bool,
     ) -> bool {
         let file = function.program_file(db);
-        let index = semantic_index(db, file);
-        let scope = index.scope_id(index.expression_scope_id(&ast::ExprRef::Name(name)));
         let module = parsed_module(db, file.python_file(db)).load(db);
-        let mut bindings = index
-            .use_def_map(scope.file_scope_id(db))
-            .bindings_at_use(name.scoped_use_id(db, file))
-            .peekable();
-        bindings.peek().is_some()
-            && bindings.all(|binding| {
-                let Some(definition) = binding.binding.definition() else {
-                    return false;
-                };
-                if definition.scope(db) != scope {
-                    return false;
+        all_reaching_bindings(db, file, name, |definition| {
+            let value = match definition.kind(db) {
+                DefinitionKind::Assignment(assignment) => {
+                    if !assignment.is_single_target(&module) {
+                        return false;
+                    }
+                    assignment.value(&module)
                 }
-                let value = match definition.kind(db) {
-                    DefinitionKind::Assignment(assignment) => {
-                        if !assignment.is_single_target(&module) {
-                            return false;
-                        }
-                        assignment.value(&module)
-                    }
-                    DefinitionKind::AnnotatedAssignment(assignment) => {
-                        let Some(value) = assignment.value(&module) else {
-                            return false;
-                        };
-                        value
-                    }
-                    _ => return false,
-                };
-                accepts(value)
-            })
+                DefinitionKind::AnnotatedAssignment(assignment) => {
+                    let Some(value) = assignment.value(&module) else {
+                        return false;
+                    };
+                    value
+                }
+                _ => return false,
+            };
+            accepts(value)
+        })
     }
 
     // A projected parameter is an entry fact, not a narrower write declaration. Mutating
@@ -1145,7 +1153,7 @@ fn supported_body(
         } else {
             match attribute.attr.id.as_str() {
                 "get" | "items" => (KnownClass::Dict, false),
-                "pop" | "update" => (KnownClass::Dict, true),
+                "pop" | "update" | "setdefault" => (KnownClass::Dict, true),
                 "append" => (KnownClass::List, true),
                 _ => return false,
             }
@@ -1158,7 +1166,18 @@ fn supported_body(
                     .last_definition
                     .body_scope(db)
                     .file_scope_id(db)
-                || !fresh_receiver(db, function, &attribute.value, class)
+                || !(fresh_receiver(db, function, &attribute.value, class)
+                    || attribute.attr.id.as_str() == "setdefault"
+                        && attribute.value.as_name_expr().is_some_and(|name| {
+                            all_reaching_bindings(db, function.program_file(db), name, |binding| {
+                                matches!(
+                                    binding.kind(db),
+                                    DefinitionKind::Parameter(
+                                        ParameterDefinitionNodeKind::VariadicKeywordParameter(_)
+                                    )
+                                )
+                            })
+                        }))
             {
                 return false;
             }
@@ -2161,6 +2180,11 @@ mod tests {
             ),
             ("pop('value', None)", "pop('marker', None)", true),
             ("kwargs['value']", "kwargs['marker']", true),
+            (
+                "forwarded = dict(kwargs)",
+                "kwargs.setdefault('marker', 42)\n    forwarded = dict(kwargs)",
+                false,
+            ),
             ("dict(kwargs)", "dict(kwargs)", false),
         ] {
             db.write_file("/src/body.py", source.replace(before, after))?;
