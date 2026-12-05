@@ -9512,9 +9512,11 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
             expected_ty = expected_ty.apply_specialization(db, specialization);
         }
 
-        // In a one-argument callback call, the failed solve belongs to this argument.
-        // An Unknown from diagnostic recovery can otherwise make the callback appear compatible.
-        let unsatisfied_callback_constraints = self.arguments.len() == 1
+        // Diagnostic recovery can substitute Unknown and hide an incompatible callback.
+        // This can also happen in a constructor such as map that infers its leading callback's
+        // signature from the remaining arguments.
+        let unsatisfied_callback_constraints = (self.arguments.len() == 1
+            || (self.constructor_kind.is_some() && adjusted_argument_index == Some(0)))
             && self.inference.is_some_and(|inference| {
                 matches!(
                     inference.solutions(db),
