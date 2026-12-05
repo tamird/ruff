@@ -33,7 +33,7 @@ use crate::types::signatures::{
 };
 use crate::types::string_annotation::SourceAnnotation;
 use crate::types::{
-    CallArguments, KnownClass, MemberLookupPolicy, ParameterKind, Signature, Type,
+    CallArguments, KnownClass, MemberLookupPolicy, Parameter, ParameterKind, Parameters, Signature, Type,
     TypeCheckDiagnostics, UnionType,
 };
 use crate::{Db, ProgramEnvironment, SemanticModel};
@@ -78,12 +78,12 @@ pub fn check_overload_body<'db>(
     Ok(diagnostics)
 }
 
-/// Check an ordinary one-argument function under a concrete incoming argument type.
+/// Check an ordinary function under the concrete inputs of a positional call.
 /// This leaves its public signature and ordinary body inference intact.
 pub fn check_fixed_function_body<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
-    argument: Type<'db>,
+    arguments: &[Type<'db>],
 ) -> Result<TypeCheckDiagnostics, BodyDomainError> {
     let ([], Some(implementation)) = function.overloads_and_implementation(db) else {
         return Err(BodyDomainError::Unsupported);
@@ -101,21 +101,33 @@ pub fn check_fixed_function_body<'db>(
         return Err(BodyDomainError::Unsupported);
     }
     let signature = implementation.raw_signature(db, ReturnCallableTypeVarScope::Lexical);
-    let Ok(parameter) = signature.parameters().iter().exactly_one() else {
-        return Err(BodyDomainError::Unsupported);
-    };
     if !signature.is_non_generic()
-        || !parameter.is_positional()
-        || argument.is_never()
-        || argument.has_indeterminate_inference(db, &env)
+        || arguments
+            .iter()
+            .any(|argument| argument.is_never() || argument.has_indeterminate_inference(db, &env))
     {
         return Err(BodyDomainError::Unsupported);
     }
-    if !argument.is_assignable_to(db, &env, parameter.annotated_type()) {
-        return Err(BodyDomainError::Inconsistent);
-    }
-    let parameter = parameter.definition().ok_or(BodyDomainError::Unsupported)?;
-    let parameters: Box<[_]> = Box::new([(parameter, argument)]);
+    let positional_call = Signature::new(
+        Parameters::standard(
+            arguments
+                .iter()
+                .map(|argument| Parameter::positional_only(None).with_annotated_type(*argument)),
+        ),
+        signature.return_ty,
+    );
+    let ProjectedBodyParameters {
+        parameters,
+        keyword_tail,
+    } = project_body_parameters(
+        db,
+        &env,
+        scope,
+        &node.parameters,
+        &signature,
+        &positional_call,
+        None,
+    )?;
     if !supported_body(db, function, node, &signature, &parameters, None) {
         return Err(BodyDomainError::Unsupported);
     }
@@ -124,7 +136,7 @@ pub fn check_fixed_function_body<'db>(
         implementation,
         None,
         parameters,
-        None,
+        keyword_tail,
         signature.return_ty,
         None,
     );
@@ -1558,8 +1570,10 @@ mod tests {
             valid = Context()
             invalid = 1
 
-            def f(ctx: Any) -> int:
-                return ctx.attrs.actual
+            def f(ctx: Any, enabled: bool = True, **options: str) -> int:
+                if enabled:
+                    return ctx.attrs.actual
+                return 0
         "#})?;
         let function = function(&db);
         let symbol = |name| {
@@ -1567,10 +1581,17 @@ mod tests {
                 .place
                 .expect_type()
         };
-        let invalid = check_fixed_function_body(&db, function, symbol("invalid")).unwrap();
+        let invalid = check_fixed_function_body(&db, function, &[symbol("invalid")]).unwrap();
         assert!(invalid.diagnostics().iter().any(|diagnostic| diagnostic.id().as_str() == "missing-attribute"));
-        let valid = check_fixed_function_body(&db, function, symbol("valid")).unwrap();
+        let valid = check_fixed_function_body(&db, function, &[symbol("valid")]).unwrap();
         assert!(valid.diagnostics().is_empty(), "{valid:#?}");
+        let disabled = check_fixed_function_body(
+            &db,
+            function,
+            &[symbol("invalid"), Type::bool_literal(false)],
+        )
+        .unwrap();
+        assert!(disabled.diagnostics().is_empty(), "{disabled:#?}");
         let ordinary = infer_complete_scope_types(&db, function.literal(&db).last_definition.body_scope(&db));
         assert!(ordinary.diagnostics().is_none_or(TypeCheckDiagnostics::is_empty));
         Ok(())
