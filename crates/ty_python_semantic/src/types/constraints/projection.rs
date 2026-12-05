@@ -378,7 +378,7 @@ impl<'db> ConstraintSet<'db, '_> {
             limits: *saved_limits,
             cache: &cache,
         };
-        let mut search = |limits: &mut SolutionContext<'_, 'db>| {
+        let search = |limits: &mut SolutionContext<'_, 'db>| {
             // Selected caller bindings constrain discovery as well as the final proof.
             // Without these bounds, dropping a selected variable from `inferable` would
             // make its original relation rigid before its selected value was applied.
@@ -487,7 +487,7 @@ impl<'db> ConstraintSet<'db, '_> {
             }
         };
         let result = search(&mut context);
-        *saved_limits = context.limits;
+        saved_limits.traversal = context.limits.traversal;
         result
     }
 
@@ -644,7 +644,7 @@ impl<'db> ConstraintSet<'db, '_> {
                     |variance, bound| Ok(choose(variance, bound)),
                 )
             });
-        *saved_limits = context.limits;
+        saved_limits.traversal = context.limits.traversal;
         result
     }
 

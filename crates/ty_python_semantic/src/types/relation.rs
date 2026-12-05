@@ -3621,7 +3621,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 if let Some(value) = literal.as_string() =>
             {
                 if !str_has_character_sequence_base(db, env) {
-                    return self.query_type_pair(
+                    return self.check_type_pair_with_goal(
                         db,
                         literal.fallback_instance(db, env),
                         target,

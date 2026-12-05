@@ -23,8 +23,8 @@ use crate::types::constraints::{
     CandidateTypeVarSolution, CandidateTypeVarSolver, ConstraintFailureEvidence, ConstraintId,
     ConstraintSet, ConstraintSetBuilder, ConstraintSetStorage, ConstructionBudget, EvidenceSource,
     InteriorNodeData, Node, NodeId, OwnedConstraintSet, OwnedConstraintSetBuilder, ProjectionError,
-    SolutionCache, SolutionContext, SolutionLimits, SolutionValidity, SolutionViolation,
-    SolutionViolationKind, SourceOrderId, TypeVarId, TypeVarSolution, continue_if_ok,
+    SolutionContext, SolutionLimits, SolutionValidity, SolutionViolation, SolutionViolationKind,
+    SourceOrderId, TypeVarId, TypeVarSolution, continue_if_ok,
 };
 use crate::types::typevar::{
     TypeVarBoundOrConstraints, TypeVarConstraints, TypeVarDomain, TypeVarSet,
@@ -3720,7 +3720,7 @@ mod tests {
             .expect("unlimited fixture construction")
         );
         let source_orders = storage.calculate_source_orders(relation.source_order);
-        let cache = SolutionCache::default();
+        let cache = crate::types::constraints::SolutionCache::default();
         let (mut walker, _) = SolutionWalker::for_node(
             db,
             &env,
@@ -3742,7 +3742,7 @@ mod tests {
         // Walk the original relation with its real declaration support. The terminal owner
         // performs upper-bound validation, then failure attribution when no path was certified.
         let source_orders = storage.calculate_source_orders(relation.source_order);
-        let cache = SolutionCache::default();
+        let cache = crate::types::constraints::SolutionCache::default();
         let (mut walker, mut path) = SolutionWalker::for_node(
             db,
             &env,
@@ -3811,7 +3811,7 @@ mod tests {
         let negative = scoped.negate(db, builder.unlimited()).diagram().unwrap();
         let mut storage = builder.storage.borrow_mut();
         let source_orders = storage.calculate_source_orders(negative.source_order);
-        let cache = SolutionCache::default();
+        let cache = crate::types::constraints::SolutionCache::default();
         let (mut walker, _) = SolutionWalker::for_node(
             db,
             &env,
