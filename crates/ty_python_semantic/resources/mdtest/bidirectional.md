@@ -954,6 +954,23 @@ def _(f: Callable[[object], None]):
     reveal_type(bounded(from_callback(f)))  # revealed: list[int]
 ```
 
+Argument types can provide a more precise context for a list than the declared upper bound:
+
+```py
+from collections.abc import Callable, Sequence
+from typing import Literal
+
+def invoke[T: Sequence[str | int]](callback: Callable[[T], None], values: T) -> None:
+    callback(values)
+
+def accepts_ok(values: list[Literal["ok"]]) -> None:
+    pass
+
+invoke(accepts_ok, ["ok"])
+invoke(accepts_ok, [])
+invoke(accepts_ok, ["wrong"])  # error: [invalid-argument-type]
+```
+
 Upper bounds also provide context for `TypedDict` and lambda parameters:
 
 ```py

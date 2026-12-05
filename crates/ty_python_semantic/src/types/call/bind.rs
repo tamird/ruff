@@ -9034,6 +9034,8 @@ pub(crate) enum ArgumentTypeContext<'db> {
         raw_parameter_type: Type<'db>,
         /// The expected parameter type, possibly specialized from the call expression's context.
         context: TypeContext<'db>,
+        /// The declared bound to use if a provisional hint introduces diagnostics.
+        fallback: Option<TypeContext<'db>>,
     },
 
     ParamSpec {
@@ -9053,6 +9055,7 @@ impl<'db> ArgumentTypeContext<'db> {
         Self::Standard {
             raw_parameter_type,
             context,
+            fallback: None,
         }
     }
 
@@ -9076,19 +9079,35 @@ impl<'db> ArgumentTypeContext<'db> {
         }
     }
 
+    /// Returns the ordinary bound when a speculative argument hint can be discarded.
+    pub(crate) fn fallback_type_context(self) -> Option<TypeContext<'db>> {
+        match self {
+            Self::Standard { fallback, .. } => fallback,
+            Self::ParamSpec { .. } => None,
+        }
+    }
+
     /// Returns the key used to deduplicate speculative inference attempts.
     ///
     /// Standard parameters are cached by their raw parameter type, since later type checking asks
     /// for that type. `ParamSpec` arguments are cached by the concrete forwarded parameter type,
     /// but still inserted through their full context so the original `P.args` or `P.kwargs` lookup
     /// key is populated too.
-    pub(crate) fn inference_cache_key(self) -> TypeContext<'db> {
+    pub(crate) fn inference_cache_key(self) -> (TypeContext<'db>, Option<TypeContext<'db>>) {
         match self {
             Self::Standard {
                 raw_parameter_type,
                 context,
-            } => context.with_expected_type(Some(raw_parameter_type)),
-            Self::ParamSpec { declared_type, .. } => TypeContext::preference(Some(declared_type)),
+                fallback: None,
+            } => (context.with_expected_type(Some(raw_parameter_type)), None),
+            Self::Standard {
+                context,
+                fallback: Some(fallback),
+                raw_parameter_type: _,
+            } => (context, Some(fallback)),
+            Self::ParamSpec { declared_type, .. } => {
+                (TypeContext::preference(Some(declared_type)), None)
+            }
         }
     }
 
@@ -9660,6 +9679,7 @@ impl<'db> Binding<'db> {
         argument_index: usize,
         call_expression_tcx: TypeContext<'db>,
         cache: &ArgumentContextCache<'db>,
+        fresh_list_hint: Option<Specialization<'db>>,
     ) -> Option<ArgumentTypeContext<'db>> {
         let argument_matches = self.matched_argument_for_call_argument(binding, argument_index)?;
         let [matched_parameter] = argument_matches.parameters.as_slice() else {
@@ -9681,9 +9701,25 @@ impl<'db> Binding<'db> {
             && let Some(TypeVarBoundOrConstraints::UpperBound(bound)) =
                 typevar.typevar(db).bound_or_constraints(db, env)
         {
+            let bound_context = TypeContext::new(Some(bound), TypeContextKind::Validity);
+            if let Some(hint) =
+                fresh_list_hint.and_then(|specialization| specialization.get(db, typevar))
+                && typevar.is_inferable(db, self.inferable_typevars)
+                && !typevar.typevar(db).is_self(db)
+                && hint != bound
+                && !hint.is_never()
+                && hint.is_fully_static(db, env)
+                && hint.is_assignable_to(db, env, bound)
+            {
+                return Some(ArgumentTypeContext::Standard {
+                    raw_parameter_type: original_parameter_type,
+                    context: TypeContext::new(Some(hint), TypeContextKind::Inferred),
+                    fallback: Some(bound_context),
+                });
+            }
             return Some(ArgumentTypeContext::standard(
                 original_parameter_type,
-                TypeContext::new(Some(bound), TypeContextKind::Validity),
+                bound_context,
             ));
         }
 
@@ -10057,7 +10093,7 @@ impl<'db> Binding<'db> {
     }
 
     /// Returns the overload's source position in the defining function's overload list.
-    fn source_overload_index(&self) -> usize {
+    pub(crate) fn source_overload_index(&self) -> usize {
         self.source_overload_index
     }
 
