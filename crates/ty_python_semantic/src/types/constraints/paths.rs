@@ -12,18 +12,21 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use ruff_index::{IndexVec, newtype_index};
 
 use crate::types::constraints::sequents::{
-    GroupedSequents, InternedSequentConstraint, Sequent, SequentGroup, SequentMap,
+    CachedSequent, GroupedSequents, Sequent, SequentGroup, SequentMap,
 };
+use crate::types::constraints::support::Support;
 use crate::types::constraints::variables::AtomicConstraint::{
     ConcreteEquivalence, ConcreteLower, ConcreteUpper, TypeVarEquivalence, TypeVarRange,
 };
 use crate::types::constraints::variables::{AtomicConstraint, UnspecializedTypeVarPolicy};
 use crate::types::constraints::{
-    Assignment, AtomicConstraintId, ConstraintSetStorage, Node, NodeId, PathVisitor, SourceOrderId,
-    TypeVarId,
+    Assignment, AtomicConstraintId, ConstraintSetStorage, ConstructionBudget, Node, NodeId,
+    PathVisitor, ProjectionError, SourceOrderId, TypeVarId, continue_if_ok,
 };
 use crate::types::typevar::TypeVarSet;
 use crate::{Db, FxIndexMap, FxIndexSet, ProgramEnvironment};
+
+type PathSequent = Sequent<AtomicConstraintId, u16, (NodeId, Option<SourceOrderId>)>;
 
 /// The position of an assignment in insertion order.
 #[newtype_index]
@@ -58,10 +61,15 @@ struct AssignmentIndex;
 #[derive(Debug)]
 pub(crate) struct PathAssignments {
     /// All of the rules that we know for inferring derived constraints on the current path.
-    sequents: Vec<Sequent<AtomicConstraintId, u16>>,
+    sequents: Vec<PathSequent>,
     /// The sequents to check when an assignment is added to the path, keyed by the assignment
     /// ignoring provenance. Implications still require evidence from their exact antecedents.
     sequent_antecedents: FxHashMap<Assignment<AtomicConstraintId>, Vec<usize>>,
+    /// Whole relations activated by atomic antecedents on this path.
+    relations: FxIndexMap<usize, u16>,
+    visiting_relations: FxHashSet<usize>,
+    /// Atomic edges inside a derived relation continue the antecedents' fuel chain.
+    origin_fuel: AssignmentFuel,
     /// Each assignment's source constraint and greatest remaining per-path fuel.
     pub(super) assignments: FxIndexMap<Assignment<AtomicConstraintId>, (AtomicConstraintId, u16)>,
     /// A view of `assignments` that ignores provenance. This lets us check for contradictions
@@ -72,6 +80,10 @@ pub(crate) struct PathAssignments {
     substituted_constraints: FxIndexSet<AtomicConstraintId>,
     /// Substitutions awaiting admission of their replacement assignment.
     pending_substitutions: Vec<(AtomicConstraintId, AtomicConstraintId)>,
+    /// The typevars that are bound by a quantifier on this path.
+    pub(super) quantified_typevars: Support,
+    /// Fresh local variables that can be solved when deriving implications from their bounds.
+    sequent_locals: Support,
     /// Positions in `assignments`, cleared when their branch is left. Fuel stays in the map so
     /// replenishment and rollback do not need to update these indices.
     positive_assignment_indices: IndexVec<AtomicConstraintId, Option<AssignmentIndex>>,
@@ -85,14 +97,12 @@ pub(crate) struct PathAssignments {
     /// letting us create them lazily.)
     discovered: FxIndexMap<AtomicConstraintId, bool>,
 
-    /// Consequents grouped by the discovery call that introduced their sequents.
-    single_replay_consequents: FxHashMap<AtomicConstraintId, Vec<AtomicConstraintId>>,
-    pair_replay_consequents:
-        FxHashMap<(AtomicConstraintId, AtomicConstraintId), Vec<AtomicConstraintId>>,
-
     /// Type variables that only involve concrete constraints and so do not participate in sequent
     /// discovery.
     independent_typevars: FxHashSet<TypeVarId>,
+    single_replay_consequents: FxHashMap<AtomicConstraintId, Vec<AtomicConstraintId>>,
+    pair_replay_consequents:
+        FxHashMap<(AtomicConstraintId, AtomicConstraintId), Vec<AtomicConstraintId>>,
 
     /// Derived assignments that have been queued up to be added to the current path.
     assignment_queue: VecDeque<(Assignment<AtomicConstraintId>, AssignmentFuel)>,
@@ -111,6 +121,7 @@ pub(super) struct PathSnapshot {
     substituted_constraints: usize,
     fuel_undo: usize,
     remaining_overall_fuel: u16,
+    relations: usize,
 }
 
 /// The total amount of fuel that we are willing to spend for this path traversal. This was
@@ -152,7 +163,7 @@ const PATH_FUEL_BUDGET: u16 = 8;
 
 /// The fuel cost of deriving a particular assignment during BDD path walking.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct AssignmentFuel {
+pub(super) struct AssignmentFuel {
     /// The amount of fuel consumed when deriving the assignment, or None if this assignment came
     /// directly from the BDD
     consumed: Option<u16>,
@@ -199,10 +210,15 @@ impl Default for PathAssignments {
         Self {
             sequents: Vec::default(),
             sequent_antecedents: FxHashMap::default(),
+            relations: FxIndexMap::default(),
+            visiting_relations: FxHashSet::default(),
+            origin_fuel: AssignmentFuel::origin(),
             assignments: FxIndexMap::default(),
             assignments_ignoring_provenance: FxIndexSet::default(),
             substituted_constraints: FxIndexSet::default(),
             pending_substitutions: Vec::default(),
+            quantified_typevars: Support::default(),
+            sequent_locals: Support::default(),
             positive_assignment_indices: IndexVec::default(),
             fuel_undo: Vec::default(),
             remaining_overall_fuel: OVERALL_FUEL_BUDGET,
@@ -274,7 +290,7 @@ impl PathAssignments {
             .into_iter()
             .filter(|constraint| emitted.contains(constraint))
             .fold(None, |source_order, constraint| {
-                let next = storage.atomic_constraint_source_order(constraint);
+                let next = storage.constraint_source_order(constraint.into_inner());
                 storage.ordered_source_order(source_order, Some(next))
             })
     }
@@ -283,6 +299,7 @@ impl PathAssignments {
     pub(super) fn new(
         constraints: impl IntoIterator<Item = AtomicConstraintId>,
         independent_typevars: FxHashSet<TypeVarId>,
+        sequent_locals: Support,
     ) -> Self {
         let discovered = constraints
             .into_iter()
@@ -291,6 +308,7 @@ impl PathAssignments {
         Self {
             discovered,
             independent_typevars,
+            sequent_locals,
             ..Self::default()
         }
     }
@@ -309,7 +327,9 @@ impl PathAssignments {
             }
             // A negative conclusion `a ∧ b → ¬c` is encoded as `a ∧ b ∧ c → false`.
             Sequent::TripleImpossibility { negated_post, .. } => Some(negated_post),
-            Sequent::SingleTautology { .. } | Sequent::PairImpossibility { .. } => None,
+            Sequent::SingleTautology { .. }
+            | Sequent::PairImpossibility { .. }
+            | Sequent::PairRelation { .. } => None,
         })
     }
 
@@ -321,9 +341,11 @@ impl PathAssignments {
         inferable: TypeVarSet<'db>,
         node: NodeId,
         visitor: &mut V,
+        construction: &ConstructionBudget,
     ) -> ControlFlow<V::Break, V::Result>
     where
         V: PathVisitor,
+        V::Break: From<ProjectionError>,
     {
         visitor.visit_node()?;
         match node.node() {
@@ -337,18 +359,27 @@ impl PathAssignments {
                     panic!("cannot visit non-atomic constraint");
                 };
 
-                let if_true = self.walk_edge(
+                let if_true = continue_if_ok(self.walk_edge(
                     db,
                     env,
                     storage,
                     inferable,
                     constraint.when_true(),
                     UnspecializedTypeVarPolicy::Ignore,
+                    construction,
                     |storage, path, new_range, found_conflict| {
                         let subtree = if found_conflict {
                             visitor.visit_impossible(db, storage, path)
                         } else {
-                            path.visit(db, env, storage, inferable, interior.if_true, visitor)
+                            path.visit(
+                                db,
+                                env,
+                                storage,
+                                inferable,
+                                interior.if_true,
+                                visitor,
+                                construction,
+                            )
                         };
                         match subtree {
                             ControlFlow::Continue(subtree) => visitor.visit_edge(
@@ -362,20 +393,29 @@ impl PathAssignments {
                             ControlFlow::Break(b) => ControlFlow::Break(b),
                         }
                     },
-                )?;
+                ))??;
 
-                let if_uncertain = self.walk_edge(
+                let if_uncertain = continue_if_ok(self.walk_edge(
                     db,
                     env,
                     storage,
                     inferable,
                     constraint.when_unconstrained(),
                     UnspecializedTypeVarPolicy::Ignore,
+                    construction,
                     |storage, path, new_range, found_conflict| {
                         let subtree = if found_conflict {
                             visitor.visit_impossible(db, storage, path)
                         } else {
-                            path.visit(db, env, storage, inferable, interior.if_uncertain, visitor)
+                            path.visit(
+                                db,
+                                env,
+                                storage,
+                                inferable,
+                                interior.if_uncertain,
+                                visitor,
+                                construction,
+                            )
                         };
                         match subtree {
                             ControlFlow::Continue(subtree) => visitor.visit_edge(
@@ -389,20 +429,29 @@ impl PathAssignments {
                             ControlFlow::Break(b) => ControlFlow::Break(b),
                         }
                     },
-                )?;
+                ))??;
 
-                let if_false = self.walk_edge(
+                let if_false = continue_if_ok(self.walk_edge(
                     db,
                     env,
                     storage,
                     inferable,
                     constraint.when_false(),
                     UnspecializedTypeVarPolicy::Ignore,
+                    construction,
                     |storage, path, new_range, found_conflict| {
                         let subtree = if found_conflict {
                             visitor.visit_impossible(db, storage, path)
                         } else {
-                            path.visit(db, env, storage, inferable, interior.if_false, visitor)
+                            path.visit(
+                                db,
+                                env,
+                                storage,
+                                inferable,
+                                interior.if_false,
+                                visitor,
+                                construction,
+                            )
                         };
                         match subtree {
                             ControlFlow::Continue(subtree) => visitor.visit_edge(
@@ -416,7 +465,7 @@ impl PathAssignments {
                             ControlFlow::Break(b) => ControlFlow::Break(b),
                         }
                     },
-                )?;
+                ))??;
 
                 visitor.leave_interior(
                     db,
@@ -440,24 +489,30 @@ impl PathAssignments {
         inferable: TypeVarSet<'db>,
         assignment: Assignment<AtomicConstraintId>,
         unspecialized_type_var_policy: UnspecializedTypeVarPolicy,
-    ) -> bool {
+        construction: &ConstructionBudget,
+    ) -> Result<bool, ProjectionError> {
         debug_assert!(self.assignment_queue.is_empty());
         self.assignment_queue
-            .push_back((assignment, AssignmentFuel::origin()));
-        self.drain_assignment_queue(
+            .push_back((assignment, self.origin_fuel));
+        match self.drain_assignment_queue(
             db,
             env,
             storage,
             inferable,
             assignment.constraint(),
             unspecialized_type_var_policy,
-        )
-        .is_ok()
+            construction,
+        ) {
+            Ok(()) => Ok(true),
+            Err(PathAssignmentError::Conflict) => Ok(false),
+            Err(PathAssignmentError::Projection(error)) => Err(error),
+        }
     }
 
     pub(super) fn snapshot(&self) -> PathSnapshot {
         PathSnapshot {
             assignments: self.assignments.len(),
+            relations: self.relations.len(),
             assignments_ignoring_provenance: self.assignments_ignoring_provenance.len(),
             substituted_constraints: self.substituted_constraints.len(),
             fuel_undo: self.fuel_undo.len(),
@@ -479,6 +534,7 @@ impl PathAssignments {
             }
         }
         self.assignments.truncate(snapshot.assignments);
+        self.relations.truncate(snapshot.relations);
         self.assignments_ignoring_provenance
             .truncate(snapshot.assignments_ignoring_provenance);
         self.substituted_constraints
@@ -517,8 +573,9 @@ impl PathAssignments {
         inferable: TypeVarSet<'db>,
         assignment: Assignment<AtomicConstraintId>,
         unspecialized_type_var_policy: UnspecializedTypeVarPolicy,
+        construction: &ConstructionBudget,
         f: impl FnOnce(&mut ConstraintSetStorage<'db>, &mut Self, Range<usize>, bool) -> R,
-    ) -> R {
+    ) -> Result<R, ProjectionError> {
         let snapshot = self.snapshot();
         let start = snapshot.assignments;
 
@@ -534,14 +591,21 @@ impl PathAssignments {
             edge = %assignment.into_inner().display(db, env, storage),
             "walk edge",
         );
-        let found_conflict = !self.assume(
+        let found_conflict = match self.assume(
             db,
             env,
             storage,
             inferable,
             assignment,
             unspecialized_type_var_policy,
-        );
+            construction,
+        ) {
+            Ok(assumed) => !assumed,
+            Err(error) => {
+                self.truncate(&snapshot);
+                return Err(error);
+            }
+        };
         if !found_conflict {
             tracing::trace!(
                 target: "ty_python_semantic::types::constraints::PathAssignment",
@@ -563,6 +627,70 @@ impl PathAssignments {
         let result = f(storage, self, start..end, found_conflict);
 
         self.truncate(&snapshot);
+        Ok(result)
+    }
+
+    /// Relation continuations carry proof and fuel context absent from atomic path keys.
+    pub(super) fn has_relation_context(&self) -> bool {
+        !self.relations.is_empty() || !self.visiting_relations.is_empty()
+    }
+
+    pub(super) fn pending_relation(&self) -> Option<(usize, NodeId, Option<SourceOrderId>)> {
+        self.relations.keys().find_map(|index| {
+            if self.visiting_relations.contains(index) {
+                return None;
+            }
+            let Sequent::PairRelation {
+                ante1: _,
+                ante2: _,
+                post: (node, source_order),
+                fuel_cost: _,
+            } = self.sequents[*index]
+            else {
+                unreachable!("only whole relations are activated");
+            };
+            Some((*index, node, source_order))
+        })
+    }
+
+    pub(super) fn with_relation<R>(
+        &mut self,
+        index: usize,
+        f: impl FnOnce(&mut Self, AssignmentFuel) -> R,
+    ) -> R {
+        let previous_fuel = self.origin_fuel;
+        self.origin_fuel = AssignmentFuel::derived(0, self.relations[&index]);
+        self.visiting_relations.insert(index);
+        let result = f(self, previous_fuel);
+        self.visiting_relations.remove(&index);
+        self.origin_fuel = previous_fuel;
+        result
+    }
+
+    pub(super) fn with_origin_fuel<R>(
+        &mut self,
+        fuel: AssignmentFuel,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous_fuel = self.origin_fuel;
+        self.origin_fuel = fuel;
+        let result = f(self);
+        self.origin_fuel = previous_fuel;
+        result
+    }
+
+    pub(super) fn with_quantified_typevars<R>(
+        &mut self,
+        quantified_typevars: &Support,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous_quantified_typevars = self.quantified_typevars.clone();
+        self.quantified_typevars |= quantified_typevars;
+        // Derived relations can introduce locals after the initial diagram walk. Their
+        // fresh identities let the path keep the same implications across sibling edges.
+        self.sequent_locals |= quantified_typevars;
+        let result = f(self);
+        self.quantified_typevars = previous_quantified_typevars;
         result
     }
 
@@ -652,15 +780,18 @@ impl PathAssignments {
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
         map: &SequentMap<'db>,
-    ) -> Range<usize> {
+        construction: &ConstructionBudget,
+    ) -> Result<Range<usize>, ProjectionError> {
+        let first_sequent = self.sequents.len();
         fn intern_sequents<'db>(
             db: &'db dyn Db,
             env: &ProgramEnvironment<'db>,
             storage: &mut ConstraintSetStorage<'db>,
-            sequents: &[Sequent<InternedSequentConstraint<'db>>],
-            dest: &mut Vec<Sequent<AtomicConstraintId, u16>>,
+            sequents: &[CachedSequent<'db>],
+            construction: &ConstructionBudget,
+            dest: &mut Vec<PathSequent>,
             antecedents: &mut FxHashMap<Assignment<AtomicConstraintId>, Vec<usize>>,
-        ) {
+        ) -> Result<(), ProjectionError> {
             for sequent in sequents {
                 let sequent_index = dest.len();
                 let mut add_antecedent =
@@ -673,6 +804,47 @@ impl PathAssignments {
                     };
 
                 let sequent = match sequent {
+                    Sequent::PairRelation {
+                        ante1,
+                        ante2,
+                        post: (post, provenance),
+                        fuel_cost: (),
+                    } => {
+                        let ante1 = storage.intern_atomic_constraint(db, env, ante1.constraint(db));
+                        let ante2 = storage.intern_atomic_constraint(db, env, ante2.constraint(db));
+                        add_antecedent(storage, ante1.when_true());
+                        add_antecedent(storage, ante2.when_true());
+                        let post = storage.load_with_provenance(
+                            db,
+                            env,
+                            post,
+                            Some(*provenance),
+                            construction,
+                        )?;
+                        let (ante1_depth, _) =
+                            storage.cached_constraint_bound_depth(db, env, ante1);
+                        let (ante2_depth, _) =
+                            storage.cached_constraint_bound_depth(db, env, ante2);
+                        let fuel_cost = storage
+                            .calculate_source_orders(post.1)
+                            .into_iter()
+                            .map(|constraint| {
+                                storage.sequent_fuel_cost(
+                                    db,
+                                    env,
+                                    constraint,
+                                    ante1_depth.max(ante2_depth),
+                                )
+                            })
+                            .max()
+                            .unwrap_or(1);
+                        Sequent::PairRelation {
+                            ante1,
+                            ante2,
+                            post,
+                            fuel_cost,
+                        }
+                    }
                     Sequent::SingleTautology { ante } => {
                         let ante = storage.intern_atomic_constraint(db, env, ante.constraint(db));
                         add_antecedent(storage, ante.when_false());
@@ -715,6 +887,7 @@ impl PathAssignments {
                         let post = storage.intern_atomic_constraint(db, env, post.constraint(db));
                         add_antecedent(storage, ante1.when_true());
                         add_antecedent(storage, ante2.when_true());
+                        add_antecedent(storage, post.when_false());
                         let (ante1_depth, _) =
                             storage.cached_constraint_bound_depth(db, env, ante1);
                         let (ante2_depth, _) =
@@ -733,6 +906,7 @@ impl PathAssignments {
                         let ante = storage.intern_atomic_constraint(db, env, ante.constraint(db));
                         let post = storage.intern_atomic_constraint(db, env, post.constraint(db));
                         add_antecedent(storage, ante.when_true());
+                        add_antecedent(storage, post.when_false());
                         let (ante_depth, _) = storage.cached_constraint_bound_depth(db, env, ante);
                         let fuel_cost = storage.sequent_fuel_cost(db, env, post, ante_depth);
                         Sequent::SingleImplication {
@@ -745,9 +919,9 @@ impl PathAssignments {
 
                 dest.push(sequent);
             }
+            Ok(())
         }
 
-        let start = self.sequents.len();
         for group in &map.sequents {
             match group {
                 SequentGroup::Ungrouped(sequents) => {
@@ -756,9 +930,10 @@ impl PathAssignments {
                         env,
                         storage,
                         sequents,
+                        construction,
                         &mut self.sequents,
                         &mut self.sequent_antecedents,
-                    );
+                    )?;
                 }
                 SequentGroup::Grouped(grouped) => {
                     let GroupedSequents {
@@ -777,22 +952,23 @@ impl PathAssignments {
                         env,
                         storage,
                         first,
+                        construction,
                         &mut self.sequents,
                         &mut self.sequent_antecedents,
-                    );
+                    )?;
                     intern_sequents(
                         db,
                         env,
                         storage,
                         second,
+                        construction,
                         &mut self.sequents,
                         &mut self.sequent_antecedents,
-                    );
+                    )?;
                 }
             }
         }
-        let end = self.sequents.len();
-        start..end
+        Ok(first_sequent..self.sequents.len())
     }
 
     /// Update our sequent map to ensure that it holds all of the sequents that involve the given
@@ -807,17 +983,32 @@ impl PathAssignments {
         storage: &mut ConstraintSetStorage<'db>,
         inferable: TypeVarSet<'db>,
         constraint: AtomicConstraintId,
-    ) {
+        construction: &ConstructionBudget,
+    ) -> Result<(), ProjectionError> {
         // If we've already processed this constraint, we can skip it.
         let (constraint_index, existing) = self.discovered.insert_full(constraint, true);
         let already_processed = existing.is_some_and(|existing| existing);
         if already_processed {
-            return;
+            return Ok(());
         }
 
+        let inferable =
+            if inferable == TypeVarSet::All || self.sequent_locals.iter().next().is_none() {
+                inferable
+            } else {
+                inferable.merge(
+                    db,
+                    TypeVarSet::from_typevars(
+                        db,
+                        self.sequent_locals
+                            .iter()
+                            .map(|id| storage.typevar_data(id)),
+                    ),
+                )
+            };
         let constraint_data = storage.atomic_constraint_data(constraint);
         if let Some(map) = SequentMap::for_constraint(db, env, constraint_data, inferable) {
-            let added = self.add_sequents(db, env, storage, map);
+            let added = self.add_sequents(db, env, storage, map, construction)?;
 
             // `projection_source_order` depends on knowing the order that sequents were discovered for
             // each constraint. Since we are salsa-caching sequent derivation, we don't have easy
@@ -889,7 +1080,7 @@ impl PathAssignments {
                 storage.empty_sequent_pairs.insert(key);
                 continue;
             }
-            let added = self.add_sequents(db, env, storage, map);
+            let added = self.add_sequents(db, env, storage, map, construction)?;
 
             // `projection_source_order` depends on knowing the order that sequents were discovered for
             // each constraint. Since we are salsa-caching sequent derivation, we don't have easy
@@ -907,6 +1098,7 @@ impl PathAssignments {
                     .collect(),
             );
         }
+        Ok(())
     }
 
     fn drain_assignment_queue<'db>(
@@ -917,7 +1109,8 @@ impl PathAssignments {
         inferable: TypeVarSet<'db>,
         source_constraint: AtomicConstraintId,
         unspecialized_type_var_policy: UnspecializedTypeVarPolicy,
-    ) -> Result<(), PathAssignmentConflict> {
+        construction: &ConstructionBudget,
+    ) -> Result<(), PathAssignmentError> {
         while let Some((assignment, fuel)) = self.assignment_queue.pop_front() {
             self.add_assignment(
                 db,
@@ -927,6 +1120,7 @@ impl PathAssignments {
                 assignment,
                 source_constraint,
                 fuel,
+                construction,
             )?;
         }
         // Either fuel limit can prevent a replacement from being admitted. Keep the original
@@ -968,7 +1162,8 @@ impl PathAssignments {
         assignment: Assignment<AtomicConstraintId>,
         source_constraint: AtomicConstraintId,
         fuel: AssignmentFuel,
-    ) -> Result<(), PathAssignmentConflict> {
+        construction: &ConstructionBudget,
+    ) -> Result<(), PathAssignmentError> {
         let representative = assignment.ignoring_provenance(storage);
         if matches!(assignment, Assignment::Unconstrained(_)) {
             // An `Unconstrained` assignment means "this constraint can go either way". If there is
@@ -1000,7 +1195,7 @@ impl PathAssignments {
                 ),
                 "found contradiction",
             );
-            return Err(PathAssignmentConflict);
+            return Err(PathAssignmentError::Conflict);
         }
 
         match self.assignments.entry(assignment) {
@@ -1068,7 +1263,15 @@ impl PathAssignments {
             .sequent_antecedents
             .get(&representative)
             .map_or(0, Vec::len);
-        self.discover_constraint(db, env, storage, inferable, assignment.constraint());
+        self.discover_constraint(
+            db,
+            env,
+            storage,
+            inferable,
+            assignment.constraint(),
+            construction,
+        )
+        .map_err(PathAssignmentError::Projection)?;
         let sequents_len = self.sequents.len();
 
         // Previously discovered sequents can only start firing if the assignment that we just
@@ -1076,7 +1279,8 @@ impl PathAssignments {
         for index in 0..previous_antecedents_len {
             let sequent_index = self.sequent_antecedents[&representative][index];
             let sequent = self.sequents[sequent_index];
-            self.check_sequent(db, env, storage, sequent)?;
+            self.check_sequent(db, env, storage, sequent_index, sequent)
+                .map_err(|_| PathAssignmentError::Conflict)?;
         }
 
         // Sequent elaboration can produce rules whose antecedents do not include the constraint
@@ -1084,7 +1288,8 @@ impl PathAssignments {
         // complete set of assignments on the current path.
         for sequent_index in previous_sequents_len..sequents_len {
             let sequent = self.sequents[sequent_index];
-            self.check_sequent(db, env, storage, sequent)?;
+            self.check_sequent(db, env, storage, sequent_index, sequent)
+                .map_err(|_| PathAssignmentError::Conflict)?;
         }
 
         // If we were able to derive any new assignments from this one, add them to the processing
@@ -1112,9 +1317,31 @@ impl PathAssignments {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
-        sequent: Sequent<AtomicConstraintId, u16>,
+        sequent_index: usize,
+        sequent: PathSequent,
     ) -> Result<(), PathAssignmentConflict> {
         match sequent {
+            Sequent::PairRelation {
+                ante1,
+                ante2,
+                fuel_cost,
+                post: _,
+            } => {
+                let Some(left) = self.max_remaining_fuel_for(ante1) else {
+                    return Ok(());
+                };
+                let Some(right) = self.max_remaining_fuel_for(ante2) else {
+                    return Ok(());
+                };
+                if let Entry::Vacant(entry) = self.relations.entry(sequent_index)
+                    && let Some(remaining) = left.min(right).checked_sub(fuel_cost)
+                    && let Some(overall) = self.remaining_overall_fuel.checked_sub(fuel_cost)
+                {
+                    self.remaining_overall_fuel = overall;
+                    entry.insert(remaining);
+                }
+                Ok(())
+            }
             Sequent::SingleTautology { ante } => {
                 self.check_single_tautology(db, env, storage, ante)
             }
@@ -1306,8 +1533,15 @@ impl PathAssignments {
 #[derive(Debug)]
 struct PathAssignmentConflict;
 
+enum PathAssignmentError {
+    Conflict,
+    Projection(ProjectionError),
+}
+
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::super::sequents::{InternedSequentConstraint, Sequent, SequentGroup, SequentMap};
     use super::super::solutions::{Polarity, SolutionWalker};
     use super::super::variables::ConcreteEquivalenceBound;
@@ -1343,6 +1577,701 @@ mod tests {
             bound_typevar,
             ty,
         )
+    }
+
+    #[test]
+    fn equivalent_provenance_conflicts_preserve_evidence() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let t = create_typevar(db, "T");
+        let builder = ConstraintSetBuilder::new();
+        let integer = KnownClass::Int.to_instance(db, &env);
+        let u = Type::TypeVar(create_typevar(db, "U"));
+        let cases = [
+            create_constraint(db, builder.unlimited(), t, KnownClass::Int),
+            ConstraintSet::constrain_typevar_lower_bound(
+                db,
+                &env,
+                builder.unlimited(),
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
+                t,
+                integer,
+            ),
+            ConstraintSet::constrain_typevar_upper_bound(
+                db,
+                &env,
+                builder.unlimited(),
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
+                t,
+                integer,
+            ),
+            ConstraintSet::constrain_typevar_upper_bound(
+                db,
+                &env,
+                builder.unlimited(),
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
+                t,
+                u,
+            ),
+            ConstraintSet::constrain_typevar_equivalence_bound(
+                db,
+                &env,
+                builder.unlimited(),
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
+                t,
+                u,
+            ),
+        ];
+        let different = [
+            create_constraint(db, builder.unlimited(), t, KnownClass::Str),
+            create_constraint(
+                db,
+                builder.unlimited(),
+                create_typevar(db, "V"),
+                KnownClass::Int,
+            ),
+        ];
+        let mut storage = builder.storage.borrow_mut();
+        let different = different.map(|set| {
+            storage
+                .interior_node_data(set.diagram().unwrap().node)
+                .constraint
+                .expect_atomic(&storage)
+        });
+        for case in cases {
+            let original = storage
+                .interior_node_data(case.diagram().unwrap().node)
+                .constraint
+                .expect_atomic(&storage);
+            let atom = storage.atomic_constraint_data(original);
+            let [validity, mixed, evidence] = [
+                ConstraintProvenance::VALIDITY,
+                ConstraintProvenance::INFERRED.union(ConstraintProvenance::VALIDITY),
+                ConstraintProvenance::INFERRED,
+            ]
+            .map(|provenance| {
+                storage.intern_atomic_constraint(db, &env, atom.with_provenance(provenance))
+            });
+            for first in [validity, mixed, evidence] {
+                for second in [validity, mixed, evidence] {
+                    let mut path = PathAssignments::new(
+                        [first, second],
+                        FxHashSet::default(),
+                        Support::default(),
+                    );
+                    path.walk_edge(
+                        db,
+                        &env,
+                        &mut storage,
+                        TypeVarSet::All,
+                        first.when_true(),
+                        UnspecializedTypeVarPolicy::Ignore,
+                        &ConstructionBudget::Unlimited,
+                        |storage, path, _, conflict| {
+                            assert!(!conflict);
+                            // Truth agrees across provenance, but a declaration alone must not become
+                            // new inference evidence.
+                            assert_eq!(
+                                path.assignments.contains_key(&second.when_true()),
+                                first == second
+                            );
+                            for other in different {
+                                path.walk_edge(
+                                    db,
+                                    &env,
+                                    storage,
+                                    TypeVarSet::All,
+                                    other.when_false(),
+                                    UnspecializedTypeVarPolicy::Ignore,
+                                    &ConstructionBudget::Unlimited,
+                                    |_, _, _, conflict| {
+                                        assert!(!conflict);
+                                    },
+                                )
+                                .unwrap();
+                            }
+                            path.walk_edge(
+                                db,
+                                &env,
+                                storage,
+                                TypeVarSet::All,
+                                second.when_false(),
+                                UnspecializedTypeVarPolicy::Ignore,
+                                &ConstructionBudget::Unlimited,
+                                |_, _, _, conflict| {
+                                    assert!(conflict);
+                                },
+                            )
+                            .unwrap();
+                        },
+                    )
+                    .unwrap();
+                    // Leaving the positive branch removes the conflicting assignment.
+                    path.walk_edge(
+                        db,
+                        &env,
+                        &mut storage,
+                        TypeVarSet::All,
+                        second.when_false(),
+                        UnspecializedTypeVarPolicy::Ignore,
+                        &ConstructionBudget::Unlimited,
+                        |storage, path, _, conflict| {
+                            assert!(!conflict);
+                            path.walk_edge(
+                                db,
+                                &env,
+                                storage,
+                                TypeVarSet::All,
+                                first.when_true(),
+                                UnspecializedTypeVarPolicy::Ignore,
+                                &ConstructionBudget::Unlimited,
+                                |_, _, _, conflict| {
+                                    assert!(conflict);
+                                },
+                            )
+                            .unwrap();
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn negated_consequent_rechecks_a_cached_implication() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let t = create_typevar(db, "T");
+        let builder = ConstraintSetBuilder::new();
+        let exact = create_constraint(db, builder.unlimited(), t, KnownClass::Object);
+        let lower = ConstraintSet::constrain_typevar_lower_bound(
+            db,
+            &env,
+            builder.unlimited(),
+            ConstraintProvenance::INFERRED,
+            TypeVarSet::All,
+            t,
+            KnownClass::Str.to_instance(db, &env),
+        );
+        let mut storage = builder.storage.borrow_mut();
+        let exact = storage
+            .interior_node_data(exact.diagram().unwrap().node)
+            .constraint
+            .expect_atomic(&storage);
+        let lower = storage
+            .interior_node_data(lower.diagram().unwrap().node)
+            .constraint
+            .expect_atomic(&storage);
+        let mut path = PathAssignments::default();
+        path.walk_edge(
+            db,
+            &env,
+            &mut storage,
+            TypeVarSet::All,
+            exact.when_true(),
+            UnspecializedTypeVarPolicy::Ignore,
+            &ConstructionBudget::Unlimited,
+            |storage, path, _, conflict| {
+                assert!(!conflict);
+                // This branch discovers `T = object => str <= T`. Its consequence is then
+                // rolled back while the implication remains cached for sibling branches.
+                path.walk_edge(
+                    db,
+                    &env,
+                    storage,
+                    TypeVarSet::All,
+                    lower.when_true(),
+                    UnspecializedTypeVarPolicy::Ignore,
+                    &ConstructionBudget::Unlimited,
+                    |_, _, _, conflict| {
+                        assert!(!conflict);
+                    },
+                )
+                .unwrap();
+                path.walk_edge(
+                    db,
+                    &env,
+                    storage,
+                    TypeVarSet::All,
+                    lower.when_false(),
+                    UnspecializedTypeVarPolicy::Ignore,
+                    &ConstructionBudget::Unlimited,
+                    |_, _, _, conflict| assert!(conflict),
+                )
+                .unwrap();
+            },
+        )
+        .unwrap();
+        // Without the antecedent, the same negative edge is satisfiable.
+        path.walk_edge(
+            db,
+            &env,
+            &mut storage,
+            TypeVarSet::All,
+            lower.when_false(),
+            UnspecializedTypeVarPolicy::Ignore,
+            &ConstructionBudget::Unlimited,
+            |_, _, _, conflict| assert!(!conflict),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn negated_consequent_rechecks_a_cached_pair_implication() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let builder = ConstraintSetBuilder::new();
+        let left = create_constraint(
+            db,
+            builder.unlimited(),
+            create_typevar(db, "T"),
+            KnownClass::Int,
+        );
+        let right = create_constraint(
+            db,
+            builder.unlimited(),
+            create_typevar(db, "U"),
+            KnownClass::Str,
+        );
+        let post = create_constraint(
+            db,
+            builder.unlimited(),
+            create_typevar(db, "V"),
+            KnownClass::Bytes,
+        );
+        let mut storage = builder.storage.borrow_mut();
+        let [left, right, post] = [left, right, post].map(|set| {
+            storage
+                .interior_node_data(set.diagram().unwrap().node)
+                .constraint
+                .expect_atomic(&storage)
+        });
+        let map = SequentMap {
+            sequents: Box::new([SequentGroup::Ungrouped(Box::new([
+                Sequent::PairImplication {
+                    ante1: InternedSequentConstraint::new(db, storage.atomic_constraint_data(left)),
+                    ante2: InternedSequentConstraint::new(
+                        db,
+                        storage.atomic_constraint_data(right),
+                    ),
+                    post: InternedSequentConstraint::new(db, storage.atomic_constraint_data(post)),
+                    fuel_cost: (),
+                    is_substitution: false,
+                },
+            ]))]),
+        };
+        let mut path = PathAssignments::default();
+        path.walk_edge(
+            db,
+            &env,
+            &mut storage,
+            TypeVarSet::All,
+            left.when_true(),
+            UnspecializedTypeVarPolicy::Ignore,
+            &ConstructionBudget::Unlimited,
+            |storage, path, _, conflict| {
+                assert!(!conflict);
+                path.walk_edge(
+                    db,
+                    &env,
+                    storage,
+                    TypeVarSet::All,
+                    right.when_true(),
+                    UnspecializedTypeVarPolicy::Ignore,
+                    &ConstructionBudget::Unlimited,
+                    |storage, path, _, conflict| {
+                        assert!(!conflict);
+                        path.walk_edge(
+                            db,
+                            &env,
+                            storage,
+                            TypeVarSet::All,
+                            post.when_true(),
+                            UnspecializedTypeVarPolicy::Ignore,
+                            &ConstructionBudget::Unlimited,
+                            |storage, path, _, conflict| {
+                                assert!(!conflict);
+                                path.add_sequents(
+                                    db,
+                                    &env,
+                                    storage,
+                                    &map,
+                                    &ConstructionBudget::Unlimited,
+                                )
+                                .unwrap();
+                            },
+                        )
+                        .unwrap();
+                        path.walk_edge(
+                            db,
+                            &env,
+                            storage,
+                            TypeVarSet::All,
+                            post.when_false(),
+                            UnspecializedTypeVarPolicy::Ignore,
+                            &ConstructionBudget::Unlimited,
+                            |_, _, _, conflict| assert!(conflict),
+                        )
+                        .unwrap();
+                    },
+                )
+                .unwrap();
+                // Removing either antecedent makes the negative consequence satisfiable.
+                path.walk_edge(
+                    db,
+                    &env,
+                    storage,
+                    TypeVarSet::All,
+                    post.when_false(),
+                    UnspecializedTypeVarPolicy::Ignore,
+                    &ConstructionBudget::Unlimited,
+                    |_, _, _, conflict| {
+                        assert!(!conflict);
+                    },
+                )
+                .unwrap();
+            },
+        )
+        .unwrap();
+        path.walk_edge(
+            db,
+            &env,
+            &mut storage,
+            TypeVarSet::All,
+            right.when_true(),
+            UnspecializedTypeVarPolicy::Ignore,
+            &ConstructionBudget::Unlimited,
+            |storage, path, _, conflict| {
+                assert!(!conflict);
+                path.walk_edge(
+                    db,
+                    &env,
+                    storage,
+                    TypeVarSet::All,
+                    post.when_false(),
+                    UnspecializedTypeVarPolicy::Ignore,
+                    &ConstructionBudget::Unlimited,
+                    |_, _, _, conflict| {
+                        assert!(!conflict);
+                    },
+                )
+                .unwrap();
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn derived_relations_preserve_witnesses_and_domains() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let string = KnownClass::Str.to_instance(db, &env);
+        let integer = KnownClass::Int.to_instance(db, &env);
+        let left = create_typevar(db, "Left");
+        let right = create_typevar(db, "Right");
+        let result = create_typevar(db, "Result");
+        let list_string = KnownClass::List.to_specialized_instance(db, &env, &[string]);
+        let list_integer = KnownClass::List.to_specialized_instance(db, &env, &[integer]);
+        for (domain, expected, negative, valid) in [
+            (string, list_string, false, true),
+            (string, list_integer, false, false),
+            (integer, list_string, false, false),
+            (integer, list_string, true, true),
+            (string, list_string, true, false),
+        ] {
+            let local = create_typevar(db, "Local").map_bound_or_constraints(db, |_| {
+                Some(TypeVarBoundOrConstraints::UpperBound(domain))
+            });
+            let relation = ConstraintSetBuilder::new().into_owned(|builder| {
+                let list_local =
+                    KnownClass::List.to_specialized_instance(db, &env, &[Type::TypeVar(local)]);
+                let body =
+                    create_constraint(db, builder, local, KnownClass::Str).and(db, builder, || {
+                        ConstraintSet::constrain_typevar_equivalence_bound(
+                            db,
+                            &env,
+                            builder,
+                            ConstraintProvenance::INFERRED,
+                            TypeVarSet::All,
+                            result,
+                            list_local,
+                        )
+                    });
+                let relation = body.reduce_inferable(
+                    db,
+                    &env,
+                    builder,
+                    TypeVarSet::from_typevars(db, [local]),
+                    TypeVarSet::All,
+                );
+                if negative {
+                    relation.negate(db, builder)
+                } else {
+                    relation
+                }
+            });
+            let builder = ConstraintSetBuilder::new();
+            let lhs = create_constraint(db, builder.unlimited(), left, KnownClass::Str);
+            let rhs = create_constraint(db, builder.unlimited(), right, KnownClass::Int);
+            let set = lhs
+                .and(db, builder.unlimited(), || rhs)
+                .and(db, builder.unlimited(), || {
+                    ConstraintSet::constrain_typevar_equivalence_bound(
+                        db,
+                        &env,
+                        builder.unlimited(),
+                        ConstraintProvenance::INFERRED,
+                        TypeVarSet::All,
+                        result,
+                        expected,
+                    )
+                });
+            let mut storage = builder.storage.borrow_mut();
+            let ante1 = storage
+                .interior_node_data(lhs.diagram().unwrap().node)
+                .constraint
+                .expect_atomic(&storage);
+            let ante2 = storage
+                .interior_node_data(rhs.diagram().unwrap().node)
+                .constraint
+                .expect_atomic(&storage);
+            let map = SequentMap {
+                sequents: Box::new([SequentGroup::Ungrouped(Box::new([Sequent::PairRelation {
+                    ante1: InternedSequentConstraint::new(
+                        db,
+                        storage.atomic_constraint_data(ante1),
+                    ),
+                    ante2: InternedSequentConstraint::new(
+                        db,
+                        storage.atomic_constraint_data(ante2),
+                    ),
+                    post: (relation, ConstraintProvenance::INFERRED),
+                    fuel_cost: (),
+                }]))]),
+            };
+            let set = set.diagram().unwrap();
+            let orders = storage.calculate_source_orders(set.source_order);
+            let mut path = set.node.path_assignments(db, &env, &mut storage, &orders);
+            path.add_sequents(db, &env, &mut storage, &map, &ConstructionBudget::Unlimited)
+                .unwrap();
+            let inferable = TypeVarSet::from_typevars(db, [left, right, result]);
+            let support = Support::from_typevar_set(db, &mut storage, inferable);
+            // Reusing the path exercises activation rollback, including negatively walked roots.
+            for polarity in [Polarity::Positive, Polarity::Negative] {
+                let node = if polarity == Polarity::Positive {
+                    set.node
+                } else {
+                    set.node
+                        .negate(&mut storage, &ConstructionBudget::Unlimited)
+                        .unwrap()
+                };
+                let orders = storage.calculate_source_orders(set.source_order);
+                let (mut walker, _) = SolutionWalker::for_node(
+                    db,
+                    &env,
+                    &mut storage,
+                    orders,
+                    inferable,
+                    SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
+                    (set.node, set.source_order),
+                );
+                let ControlFlow::Continue(()) = walker.visit_node(
+                    db,
+                    &env,
+                    &mut storage,
+                    &mut path,
+                    Some(&support),
+                    polarity,
+                    node,
+                ) else {
+                    panic!("unlimited fixture traversal exhausted");
+                };
+                let candidates = walker.finish();
+                assert_eq!(
+                    !matches!(candidates, CandidateSolutions::Unsatisfiable),
+                    valid,
+                    "domain={domain:?}, expected={expected:?}, negative={negative}, polarity={polarity:?}"
+                );
+                let selection = ConstraintSetBuilder::new();
+                let solved = candidates.solve(db, &env, &selection);
+                if valid {
+                    assert_matches!(solved, Solutions::Constrained(SolutionPaths::Complete(solutions)) if
+                        solutions.iter().any(|solution| {
+                            solution.is_valid() && solution.solved_typevars.iter().any(|binding| {
+                                binding.bound_typevar == result && binding.solution == expected
+                            })
+                        })
+                    );
+                } else {
+                    assert!(matches!(solved, Solutions::Unsatisfiable(_)));
+                }
+                assert!(path.assignments.is_empty());
+                assert!(path.relations.is_empty());
+                assert!(path.visiting_relations.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn derived_relation_evidence_matches_explicit_relation() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let left = create_typevar(db, "Left");
+        let right = create_typevar(db, "Right");
+        let local = create_typevar(db, "Local");
+        let result = create_typevar(db, "Result");
+        let string = KnownClass::Str.to_instance(db, &env);
+        let gradual = UnionType::from_elements(db, &env, [Type::any(), string]);
+        let inferable = TypeVarSet::from_typevars(db, [result]);
+        let relation = ConstraintSetBuilder::new().into_owned(|builder| {
+            create_constraint(db, builder, local, KnownClass::Str)
+                .and(db, builder, || {
+                    ConstraintSet::constrain_typevar_lower_bound(
+                        db,
+                        &env,
+                        builder,
+                        ConstraintProvenance::INFERRED,
+                        TypeVarSet::All,
+                        result,
+                        gradual,
+                    )
+                })
+                .reduce_inferable(
+                    db,
+                    &env,
+                    builder,
+                    TypeVarSet::from_typevars(db, [local]),
+                    TypeVarSet::All,
+                )
+        });
+        for reverse in [false, true] {
+            for reload in [false, true] {
+                let builder = ConstraintSetBuilder::new();
+                let lhs = create_constraint(db, builder.unlimited(), left, KnownClass::Str);
+                let rhs = create_constraint(db, builder.unlimited(), right, KnownClass::Int);
+                let antecedents = lhs.and(db, builder.unlimited(), || rhs);
+                let later = ConstraintSet::constrain_typevar_upper_bound(
+                    db,
+                    &env,
+                    builder.unlimited(),
+                    ConstraintProvenance::INFERRED,
+                    TypeVarSet::All,
+                    result,
+                    string,
+                );
+                let explicit = builder.unlimited().load(db, &env, &relation);
+                let explicit = if reverse {
+                    later.and(db, builder.unlimited(), || explicit).and(
+                        db,
+                        builder.unlimited(),
+                        || antecedents,
+                    )
+                } else {
+                    antecedents.and(db, builder.unlimited(), || explicit).and(
+                        db,
+                        builder.unlimited(),
+                        || later,
+                    )
+                };
+                let expected = explicit.solutions(db, &env, inferable).unwrap();
+                assert!(matches!(
+                    expected,
+                    Solutions::Constrained(SolutionPaths::Complete(_))
+                ));
+                let implicit = if reverse {
+                    later.and(db, builder.unlimited(), || antecedents)
+                } else {
+                    antecedents.and(db, builder.unlimited(), || later)
+                };
+                let implicit = if reload {
+                    let implicit = implicit.diagram().unwrap();
+                    let owned = match implicit.node.node() {
+                        Node::Interior(root) => OwnedConstraintSetBuilder::snapshot(
+                            &builder.storage.borrow(),
+                            root,
+                            implicit.source_order.unwrap(),
+                        ),
+                        Node::AlwaysTrue | Node::AlwaysFalse => {
+                            unreachable!("test relation is nonterminal")
+                        }
+                    };
+                    builder.unlimited().load(db, &env, &owned)
+                } else {
+                    implicit
+                };
+                let mut storage = builder.storage.borrow_mut();
+                let ante1 = storage
+                    .interior_node_data(lhs.diagram().unwrap().node)
+                    .constraint
+                    .expect_atomic(&storage);
+                let ante2 = storage
+                    .interior_node_data(rhs.diagram().unwrap().node)
+                    .constraint
+                    .expect_atomic(&storage);
+                let map = SequentMap {
+                    sequents: Box::new([SequentGroup::Ungrouped(Box::new([
+                        Sequent::PairRelation {
+                            ante1: InternedSequentConstraint::new(
+                                db,
+                                storage.atomic_constraint_data(ante1),
+                            ),
+                            ante2: InternedSequentConstraint::new(
+                                db,
+                                storage.atomic_constraint_data(ante2),
+                            ),
+                            post: (relation.clone(), ConstraintProvenance::INFERRED),
+                            fuel_cost: (),
+                        },
+                    ]))]),
+                };
+                let implicit = implicit.diagram().unwrap();
+                let orders = storage.calculate_source_orders(implicit.source_order);
+                let mut path = implicit
+                    .node
+                    .path_assignments(db, &env, &mut storage, &orders);
+                path.add_sequents(db, &env, &mut storage, &map, &ConstructionBudget::Unlimited)
+                    .unwrap();
+                let support = Support::from_typevar_set(db, &mut storage, inferable);
+                let orders = storage.calculate_source_orders(implicit.source_order);
+                let (mut walker, _) = SolutionWalker::for_node(
+                    db,
+                    &env,
+                    &mut storage,
+                    orders,
+                    inferable,
+                    SolutionLimits::unbounded(&ConstructionBudget::Unlimited),
+                    (implicit.node, implicit.source_order),
+                );
+                let ControlFlow::Continue(()) = walker.visit_node(
+                    db,
+                    &env,
+                    &mut storage,
+                    &mut path,
+                    Some(&support),
+                    Polarity::Positive,
+                    implicit.node,
+                ) else {
+                    panic!("unlimited fixture traversal exhausted");
+                };
+                let candidates = walker.finish();
+                drop(storage);
+                assert_eq!(
+                    candidates.solve(db, &env, &builder),
+                    expected,
+                    "reverse={reverse}, reload={reload}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1457,7 +2386,14 @@ mod tests {
                 },
             ]))]),
         };
-        path.add_sequents(db, &env, &mut storage, &rules);
+        path.add_sequents(
+            db,
+            &env,
+            &mut storage,
+            &rules,
+            &ConstructionBudget::Unlimited,
+        )
+        .unwrap();
 
         let [a, b, c] = [a, b, c].map(|atom| {
             let bound = atom
@@ -1473,7 +2409,9 @@ mod tests {
                 TypeVarSet::All,
                 id.when_true(),
                 UnspecializedTypeVarPolicy::Ignore,
+                &ConstructionBudget::Unlimited,
             )
+            .unwrap()
         };
 
         // Validating A cannot supply inference evidence for B.
@@ -1537,7 +2475,7 @@ mod tests {
                 source_orders.clone(),
                 inferable,
                 context,
-                diagram.node,
+                (diagram.node, diagram.source_order),
             );
             assert_eq!(
                 walker.visit_node(
@@ -1561,7 +2499,7 @@ mod tests {
                 source_orders.clone(),
                 inferable,
                 context,
-                diagram.node,
+                (diagram.node, diagram.source_order),
             );
             walker
                 .visit_node(
