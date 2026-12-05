@@ -9,7 +9,7 @@ use std::ops::{Deref, DerefMut};
 
 /// Uniquely identifies a symbol in a given scope.
 #[newtype_index]
-#[derive(Ord, PartialOrd, get_size2::GetSize)]
+#[derive(Ord, PartialOrd, get_size2::GetSize, salsa::SalsaValue)]
 pub struct ScopedSymbolId;
 
 /// A symbol in a given scope.

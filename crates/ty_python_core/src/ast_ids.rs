@@ -53,7 +53,7 @@ pub struct PlaceUse {
 #[derive(Debug)]
 pub(super) struct AstIdsBuilder<'db> {
     definitions: IndexVec<NodeDefinitionId, Definition<'db>>,
-    star_import_definitions: FxHashMap<DefinitionNodeKey, Vec<Definition<'db>>>,
+    grouped_definitions: FxHashMap<DefinitionNodeKey, Vec<Definition<'db>>>,
     root: Box<[NodeIds]>,
 }
 
@@ -77,23 +77,10 @@ impl<'db> AstIdsBuilder<'db> {
         None
     }
 
-    /// Keeps the alias queryable even if the wildcard import is invalid, cannot be
-    /// resolved, or binds no names.
-    pub(super) fn register_star_import(&mut self, key: DefinitionNodeKey) {
-        self.star_import_definitions.entry(key).or_default();
-    }
-
-    /// Records one name bound by a wildcard import. If the alias binds exactly one name,
-    /// [`Self::finish`] packs its definition alongside the regular definitions.
-    pub(super) fn record_star_import_definition(
-        &mut self,
-        key: DefinitionNodeKey,
-        definition: Definition<'db>,
-    ) {
-        self.star_import_definitions
-            .entry(key)
-            .or_default()
-            .push(definition);
+    /// Wildcard imports and host-provided statements can bind zero or more names.
+    /// Retain empty groups so callers can distinguish them from unregistered nodes.
+    pub(super) fn definition_group(&mut self, key: DefinitionNodeKey) -> &mut Vec<Definition<'db>> {
+        self.grouped_definitions.entry(key).or_default()
     }
 
     pub(super) fn definition(&self, key: DefinitionNodeKey) -> Option<&Definition<'db>> {
@@ -104,7 +91,7 @@ impl<'db> AstIdsBuilder<'db> {
     pub(super) fn with_node_count(node_count: usize) -> Self {
         Self {
             definitions: IndexVec::new(),
-            star_import_definitions: FxHashMap::default(),
+            grouped_definitions: FxHashMap::default(),
             root: vec![NodeIds::default(); node_count].into_boxed_slice(),
         }
     }
@@ -157,17 +144,17 @@ impl<'db> AstIdsBuilder<'db> {
     /// Packs definitions, use IDs and their lexical places in node-index order.
     /// The IDs themselves keep the order in which the flow builder visited uses in each scope.
     pub(super) fn finish(mut self) -> AstIds<'db> {
-        let star_imports = std::mem::take(&mut self.star_import_definitions);
-        let mut non_single_star_imports = Vec::with_capacity(star_imports.len());
+        let groups = std::mem::take(&mut self.grouped_definitions);
+        let mut non_single_definitions = Vec::with_capacity(groups.len());
         #[expect(
             clippy::iter_over_hash_type,
-            reason = "each wildcard import is independently partitioned by definition count"
+            reason = "each group is independently partitioned by definition count"
         )]
-        for (key, definitions) in star_imports {
+        for (key, definitions) in groups {
             if let [definition] = definitions.as_slice() {
                 self.record_single_definition(key, *definition);
             } else {
-                non_single_star_imports.push((key, definitions.into_boxed_slice()));
+                non_single_definitions.push((key, definitions.into_boxed_slice()));
             }
         }
 
@@ -212,7 +199,7 @@ impl<'db> AstIdsBuilder<'db> {
         AstIds {
             pages: pages.into_boxed_slice(),
             definitions: definitions.into_boxed_slice(),
-            non_single_star_imports: FrozenMap::from_entries(non_single_star_imports),
+            non_single_definitions: FrozenMap::from_entries(non_single_definitions),
             use_ids: use_ids.into(),
             places_plus_one: places_plus_one.into(),
             scopes: scopes.into_boxed_slice(),
@@ -269,7 +256,7 @@ pub(crate) struct AstIds<'db> {
     pages: Box<[NodePage]>,
     definitions: Box<[Definition<'db>]>,
     /// Wildcard imports that bind zero or multiple names.
-    non_single_star_imports: FrozenMap<DefinitionNodeKey, Box<[Definition<'db>]>>,
+    non_single_definitions: FrozenMap<DefinitionNodeKey, Box<[Definition<'db>]>>,
     use_ids: PackedIds<ScopedUseId>,
     /// Symbol or member ordinals in the same order as `use_ids`. The expression determines
     /// which table to use. Keeping these in the AST index lets an edit change a read's place
@@ -299,7 +286,7 @@ impl<'db> AstIds<'db> {
     pub(super) fn definitions(&self, key: DefinitionNodeKey) -> Option<&[Definition<'db>]> {
         self.definition(key)
             .map(std::slice::from_ref)
-            .or_else(|| self.non_single_star_imports.get(&key).map(AsRef::as_ref))
+            .or_else(|| self.non_single_definitions.get(&key).map(AsRef::as_ref))
     }
 
     fn use_index(&self, node: ast::NodeIndex) -> Option<usize> {
@@ -351,6 +338,27 @@ impl<'db> AstIds<'db> {
     pub(super) fn try_use_id(&self, key: impl Into<ExpressionNodeKey>) -> Option<ScopedUseId> {
         self.use_index(key.into().index())
             .map(|index| self.use_ids.get(index))
+    }
+
+    pub(super) fn uses(&self) -> impl Iterator<Item = (ast::NodeIndex, ScopedUseId)> + '_ {
+        (0_u32..)
+            .step_by(NODES_PER_PAGE)
+            .zip(&*self.pages)
+            .flat_map(move |(first_node, page)| {
+                let mut remaining = page.use_mask;
+                let mut use_index = page.first_use as usize;
+                std::iter::from_fn(move || {
+                    if remaining == 0 {
+                        return None;
+                    }
+                    let offset = remaining.trailing_zeros();
+                    remaining &= remaining - 1;
+                    let node = ast::NodeIndex::from(first_node + offset);
+                    let use_id = self.use_ids.get(use_index);
+                    use_index += 1;
+                    Some((node, use_id))
+                })
+            })
     }
 }
 
@@ -529,5 +537,11 @@ mod tests {
         assert_eq!(lookup(192), Some(3));
         assert_eq!(lookup(193), None);
         assert_eq!(lookup(256), None);
+        assert_eq!(
+            ids.uses()
+                .map(|(node, use_id)| (root_index(node), use_id.as_u32()))
+                .collect::<Vec<_>>(),
+            vec![(0, 1), (63, 2), (64, 0), (192, 3)]
+        );
     }
 }
