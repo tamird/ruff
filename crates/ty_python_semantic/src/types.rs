@@ -3052,6 +3052,40 @@ impl<'db> Type<'db> {
         Some((alias.origin(db), alias.specialization(db)))
     }
 
+    /// Returns the type arguments of the first specialization of `base` in this type's MRO.
+    ///
+    /// Pass the unspecialized class object, such as `Base` for an instance of
+    /// `class Child(Base[int])`. The result for that instance is `[int]`.
+    /// Returns `None` if the type has no class MRO or the base does not occur in it.
+    pub fn type_arguments_for_base(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        base: Type<'db>,
+    ) -> Option<&'db [Type<'db>]> {
+        let Type::ClassLiteral(base) = base.resolve_type_alias(db) else {
+            return None;
+        };
+        let ClassLiteral::Static(base) = base else {
+            return None;
+        };
+        Some(self.specialization_in_mro(db, env, base)?.types(db))
+    }
+
+    fn specialization_in_mro(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        class: StaticClassLiteral<'db>,
+    ) -> Option<Specialization<'db>> {
+        self.nominal_class(db, env)?
+            .iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .filter_map(ClassType::into_generic_alias)
+            .find(|base| base.origin(db) == class)
+            .map(|base| base.specialization(db))
+    }
+
     /// If this type is a class instance, returns its class.
     fn nominal_class(
         self,

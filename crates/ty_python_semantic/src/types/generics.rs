@@ -5324,34 +5324,23 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                 return Ok(());
             }
 
-            (Type::NominalInstance(formal_nominal), Type::NominalInstance(actual_nominal)) => {
+            (Type::NominalInstance(formal_nominal), actual @ Type::NominalInstance(_)) => {
                 if let Some(formal_alias) = formal_nominal.class(db, self.env).into_generic_alias()
+                    && let Some(base_specialization) =
+                        actual.specialization_in_mro(db, self.env, formal_alias.origin(db))
                 {
-                    let formal_origin = formal_alias.origin(db);
-                    for base in actual_nominal.class(db, self.env).iter_mro(db) {
-                        let ClassBase::Class(ClassType::Generic(base_alias)) = base else {
-                            continue;
-                        };
-                        if formal_origin != base_alias.origin(db) {
-                            continue;
-                        }
-                        let generic_context = formal_alias
-                            .specialization(db)
-                            .generic_context(db)
-                            .variables(db);
-                        let formal_specialization = formal_alias.specialization(db).types(db);
-                        let base_specialization = base_alias.specialization(db).types(db);
-                        for (typevar, formal_ty, base_ty) in itertools::izip!(
-                            generic_context,
-                            formal_specialization,
-                            base_specialization
-                        ) {
-                            let variance =
-                                polarity.compose_thunk(|| specialization_variance(db, typevar));
-                            self.infer_map_impl(*formal_ty, *base_ty, variance, visitor)?;
-                        }
-                        return Ok(());
+                    let formal_specialization = formal_alias.specialization(db);
+                    let generic_context = formal_specialization.generic_context(db).variables(db);
+                    for (typevar, formal_ty, base_ty) in itertools::izip!(
+                        generic_context,
+                        formal_specialization.types(db),
+                        base_specialization.types(db)
+                    ) {
+                        let variance =
+                            polarity.compose_thunk(|| specialization_variance(db, typevar));
+                        self.infer_map_impl(*formal_ty, *base_ty, variance, visitor)?;
                     }
+                    return Ok(());
                 }
             }
 
