@@ -1328,6 +1328,14 @@ fn supported_body(
                             && statements(db, function, domain, locals, callees, &clause.body)
                     })
             }
+            ast::Stmt::For(statement) => {
+                !statement.is_async
+                    && statement.target.is_name_expr()
+                    && statement.iter.is_tuple_expr()
+                    && supported(&statement.iter)
+                    && statements(db, function, domain, locals, callees, &statement.body)
+                    && statements(db, function, domain, locals, callees, &statement.orelse)
+            }
             ast::Stmt::Assign(assignment) => {
                 let [ast::Expr::Name(name)] = assignment.targets.as_slice() else {
                     return false;
@@ -1571,7 +1579,10 @@ mod tests {
             invalid = 1
 
             def f(ctx: Any, enabled: bool = True, **options: str) -> int:
-                if enabled:
+                inspect = False
+                for item in (enabled,):
+                    inspect = item
+                if inspect:
                     return ctx.attrs.actual
                 return 0
         "#})?;
