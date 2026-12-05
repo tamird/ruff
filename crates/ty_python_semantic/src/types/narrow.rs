@@ -2332,7 +2332,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                 let constraints =
                     Self::merge_optional_constraints_and(constraints, unpacked_constraints);
                 if let Some(alias_predicate) = index.narrowing_alias_predicate(expression_node)
-                    && self.is_valid_alias(name, expression, alias_predicate, is_positive)
+                    && self.is_valid_alias(name, expression, alias_predicate, Some(is_positive))
                 {
                     let mut aliased_constraints =
                         self.evaluate_expression_predicate(alias_predicate.expression, is_positive);
@@ -2480,7 +2480,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
         name: &ast::ExprName,
         expression: Expression<'db>,
         alias: &NarrowingAliasPredicate<'db>,
-        is_positive: bool,
+        truthiness: Option<bool>,
     ) -> bool {
         let db = self.db;
         match alias.expression.node_ref(db).node(self.module) {
@@ -2540,6 +2540,9 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                 {
                     return true;
                 }
+                let Some(is_positive) = truthiness else {
+                    return false;
+                };
                 if matches!(definition.kind(db), DefinitionKind::LoopHeader(_)) {
                     // Inferring a mixed loop header could depend on this predicate itself.
                     return false;
@@ -2688,54 +2691,40 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
         let file = expression.program_file(db);
         let index = semantic_index(db, file);
         let alias = index
-            .narrowing_alias_predicate(ast::ExprRef::Name(name))?
-            .expression;
+            .narrowing_alias_predicate(ast::ExprRef::Name(name))?;
         let scope = expression.scope(db);
-        if alias.scope(db) != scope {
+        if alias.expression.scope(db) != scope {
             return None;
         }
-        let original = alias.node_ref(db).node(self.module);
-        let [subject @ ast::Expr::Name(_)] = original.as_call_expr()?.arguments.args.as_ref()
-        else {
+        let call = alias.expression.node_ref(db).node(self.module).as_call_expr()?;
+        let [ast::Expr::Name(subject)] = call.arguments.args.as_ref() else {
             return None;
         };
-        let use_id = name.scoped_use_id(db, file);
-        let use_def = index.use_def_map(db, scope.file_scope_id(db));
-        // A loop-carried result can come from a previous iteration even when the
-        // assignment's source location is unchanged.
-        let definition = use_def
-            .bindings_at_use(use_id)
-            .exactly_one()
-            .ok()?
-            .binding
-            .definition()?;
-        if ExpressionNodeKey::from(definition.kind(db).value(self.module)?)
-            != ExpressionNodeKey::from(original)
-        {
+        if !call.arguments.keywords.is_empty() {
             return None;
         }
-        let subject_place = index
-            .place_table(scope.file_scope_id(db))
-            .place_id(&PlaceExpr::try_from_expr(subject)?)?;
-        // A nested writer can rebind the subject without appearing between the two uses.
-        if use_def.reachable_bindings(subject_place).any(|binding| {
-            binding.binding.definition().is_some_and(|definition| {
-                matches!(definition.kind(db), DefinitionKind::NestedBindings(_))
+
+        let scope_id = scope.file_scope_id(db);
+        let places = index.place_table(scope_id);
+        let alias_symbol = places.symbol_id(name.id.as_str())?;
+        let subject_symbol = places.symbol_id(subject.id.as_str())?;
+        if !places.symbol(alias_symbol).is_local() || !places.symbol(subject_symbol).is_local() {
+            return None;
+        }
+
+        // A nested function can rebind either local without an assignment in this scope.
+        let use_def = index.use_def_map(db, scope_id);
+        if [alias_symbol, subject_symbol].into_iter().any(|symbol| {
+            use_def.reachable_bindings(symbol.into()).any(|binding| {
+                binding.binding.definition().is_some_and(|definition| {
+                    matches!(definition.kind(db), DefinitionKind::NestedBindings(_))
+                })
             })
         }) {
             return None;
         }
-        let captured: SmallVec<[_; 2]> = use_def
-            .bindings_at_use(index.try_expression_use_id(subject.into())?)
-            .map(|binding| binding.binding_order)
-            .collect();
-        let mut current = use_def.multi_bindings_at_use(use_id, subject_place)?;
-        std::iter::once(current.next()?)
-            .chain(current)
-            .all(|binding| {
-                binding.binding.definition().is_some() && captured.contains(&binding.binding_order)
-            })
-            .then_some(alias)
+
+        self.is_valid_alias(name, expression, alias, None).then_some(alias.expression)
     }
 
     fn binding_assigns_alias(
