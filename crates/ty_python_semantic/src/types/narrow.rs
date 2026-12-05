@@ -1806,7 +1806,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                 let index = semantic_index(db, expression.program_file(db));
                 let constraints = self.evaluate_simple_expr(expression_node, is_positive);
                 if let Some(alias_predicate) = index.narrowing_alias_predicate(expression_node)
-                    && self.is_valid_alias(name, expression, alias_predicate, is_positive)
+                    && self.is_valid_alias(name, expression, alias_predicate, Some(is_positive))
                 {
                     let aliased_constraints =
                         self.evaluate_expression_predicate(alias_predicate.expression, is_positive);
@@ -1879,7 +1879,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
         name: &ast::ExprName,
         expression: Expression<'db>,
         alias: &NarrowingAliasPredicate<'db>,
-        is_positive: bool,
+        truthiness: Option<bool>,
     ) -> bool {
         let db = self.db;
         let scope = expression.scope(db);
@@ -1917,6 +1917,9 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                 {
                     return true;
                 }
+                let Some(is_positive) = truthiness else {
+                    return false;
+                };
                 if matches!(definition.kind(db), DefinitionKind::LoopHeader(_)) {
                     // Inferring a mixed loop header could depend on this predicate itself.
                     return false;
@@ -1951,6 +1954,57 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                 !definition.kind(db).is_loop_header()
                     || self.loop_header_rebinds_target(definition, visited)
             })
+    }
+
+    fn saved_call_for_class_comparison(
+        &self,
+        name: &ast::ExprName,
+        expression: Expression<'db>,
+    ) -> Option<Expression<'db>> {
+        let db = self.db;
+        let index = semantic_index(db, expression.program_file(db));
+        let alias = index.narrowing_alias_predicate(ast::ExprRef::Name(name))?;
+        let scope = expression.scope(db);
+        if alias.expression.scope(db) != scope {
+            return None;
+        }
+        let call = alias
+            .expression
+            .node_ref(db)
+            .node(self.module)
+            .as_call_expr()?;
+        let [ast::Expr::Name(subject)] = call.arguments.args.as_ref() else {
+            return None;
+        };
+        if !call.arguments.keywords.is_empty() {
+            return None;
+        }
+
+        let scope = scope.file_scope_id(db);
+        let places = index.place_table(scope);
+        let alias_symbol = places.symbol_id(name.id.as_str())?;
+        let subject_symbol = places.symbol_id(subject.id.as_str())?;
+        if !places.symbol(alias_symbol).is_local() || !places.symbol(subject_symbol).is_local() {
+            return None;
+        }
+
+        // A call to a nested function can rebind either local between the saved call and
+        // the comparison without a reassignment in this scope.
+        let use_def = index.use_def_map(db, scope);
+        if [alias_symbol, subject_symbol].into_iter().any(|symbol| {
+            use_def.reachable_bindings(symbol.into()).any(|binding| {
+                binding.binding.definition().is_some_and(|definition| {
+                    matches!(definition.kind(db), DefinitionKind::NestedBindings(_))
+                })
+            })
+        }) {
+            return None;
+        }
+
+        // The saved value is compared with a class. Another binding's truthiness cannot
+        // tell us whether it could have produced this comparison result.
+        self.is_valid_alias(name, expression, alias, None)
+            .then_some(alias.expression)
     }
 
     fn binding_assigns_alias(
@@ -4527,8 +4581,23 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             };
 
             // A comparison of `type(x)` or `x.__class__` can constrain `x` on either side.
-            for (expr, other) in [(left, rhs_ty), (right, lhs_ty)] {
-                let Some(target_expr) = exact_class_narrowing_target(db, inference, expr) else {
+            for (expr, other_expr, other) in [(left, right, rhs_ty), (right, left, lhs_ty)] {
+                let (operand, operand_inference) =
+                    if matches!(op, ast::CmpOp::Is | ast::CmpOp::IsNot)
+                        && let ast::Expr::Name(name) = expr
+                        && !other_expr.is_literal_expr()
+                        && let Some(saved) = self.saved_call_for_class_comparison(name, expression)
+                    {
+                        (
+                            saved.node_ref(db).node(self.module),
+                            infer_expression_types(db, saved, TypeContext::default()),
+                        )
+                    } else {
+                        (expr, inference)
+                    };
+                let Some(target_expr) =
+                    exact_class_narrowing_target(db, operand_inference, operand)
+                else {
                     continue;
                 };
                 let Some(target) = PlaceExpr::try_from_expr(target_expr) else {

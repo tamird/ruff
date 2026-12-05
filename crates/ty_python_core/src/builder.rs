@@ -1261,6 +1261,18 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     ) {
         match expr {
             ast::Expr::Name(_) => f(expr),
+            ast::Expr::Compare(compare) => {
+                if let Some((left, ast::CmpOp::Is | ast::CmpOp::IsNot, right)) = compare.as_single()
+                    && !left.is_literal_expr()
+                    && !right.is_literal_expr()
+                {
+                    for operand in [left, right] {
+                        if operand.is_name_expr() {
+                            f(operand);
+                        }
+                    }
+                }
+            }
             ast::Expr::UnaryOp(unary) if unary.op == ast::UnaryOp::Not => {
                 Self::walk_narrowing_alias_predicate(&unary.operand, f);
             }

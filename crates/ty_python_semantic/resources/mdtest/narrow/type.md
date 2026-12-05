@@ -548,3 +548,53 @@ def i[T](x: Foo, y: type[Spam[T]]):
     else:
         reveal_type(x)  # revealed: Foo
 ```
+
+## Saved class object
+
+```py
+from typing import final
+
+@final
+class A: ...
+
+@final
+class B: ...
+
+def saved(value: A | B):
+    saved_type = type(value)
+    if saved_type is A:
+        reveal_type(value)  # revealed: A
+
+def rebound(value: A | B):
+    saved_type = type(value)
+    value = B()
+    if saved_type is A:
+        reveal_type(value)  # revealed: B
+
+def alternate(value: A | B, replace: bool):
+    saved_type = type(value)
+    if replace:
+        saved_type = A
+    if saved_type is A:
+        reveal_type(value)  # revealed: A | B
+
+def loop(value: A | B):
+    saved_type = type(value)
+    for _ in range(2):
+        if saved_type is A:
+            reveal_type(value)  # revealed: A | B
+        value = B()
+
+
+def nested(value: A | B):
+    saved_type = type(value)
+
+    def replace():
+        nonlocal value
+        value = B()
+
+    replace()
+    if saved_type is A:
+        reveal_type(value)  # revealed: A | B
+
+```
