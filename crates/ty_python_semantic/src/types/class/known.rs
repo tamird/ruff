@@ -2,8 +2,8 @@ use crate::{
     Db, Program, ProgramEnvironment,
     place::{DefinedPlace, Definedness, Place, known_module_symbol},
     types::{
-        Binding, ClassLiteral, ClassType, GenericContext, KnownInstanceType, StaticClassLiteral,
-        SubclassOfType, Type, binding_type,
+        Binding, ClassLiteral, ClassType, KnownInstanceType, StaticClassLiteral, SubclassOfType,
+        Type, binding_type,
         bound_super::{BoundSuperError, BoundSuperType},
         class::CodeGeneratorKind,
         constraints::{ConstraintSet, ConstraintSetBuilder},
@@ -993,48 +993,23 @@ impl KnownClass {
         T: Into<Cow<'t, [Type<'db>]>>,
         'db: 't,
     {
-        fn to_specialized_class_type_impl<'db>(
-            db: &'db dyn Db,
-            env: &ProgramEnvironment<'db>,
-            class: KnownClass,
-            class_literal: StaticClassLiteral<'db>,
-            specialization: Cow<[Type<'db>]>,
-            generic_context: GenericContext<'db>,
-        ) -> ClassType<'db> {
-            if specialization.len() != generic_context.len(db) {
-                // a cache of the `KnownClass`es that we have already seen mismatched-arity
-                // specializations for (and therefore that we've already logged a warning for)
-                static MESSAGES: LazyLock<Mutex<FxHashSet<KnownClass>>> =
-                    LazyLock::new(Mutex::default);
-                if MESSAGES.lock().unwrap().insert(class) {
-                    tracing::info!(
-                        "Wrong number of types when specializing {}. \
-                 Falling back to default specialization for the symbol instead.",
-                        class.display(env.python_version(db))
-                    );
-                }
-                return class_literal.default_specialization(db);
-            }
+        static MESSAGES: LazyLock<Mutex<FxHashSet<KnownClass>>> = LazyLock::new(Mutex::default);
 
-            class_literal
-                .apply_specialization(db, |_| generic_context.specialize(db, specialization))
+        let class = self.to_class_literal(db, env).as_class_literal()?;
+        if let Some(alias) = class.specialize(db, specialization) {
+            return Some(alias.into());
         }
 
-        let class_literal = self
-            .to_class_literal(db, env)
-            .as_class_literal()?
-            .as_static()?;
-        let generic_context = class_literal.generic_context(db)?;
-        let specialization = specialization.into();
-
-        Some(to_specialized_class_type_impl(
-            db,
-            env,
-            self,
-            class_literal,
-            specialization,
-            generic_context,
-        ))
+        let class = class.as_static()?;
+        class.generic_context(db)?;
+        // A generic builtin can have a different number of parameters in the selected stubs.
+        if MESSAGES.lock().unwrap().insert(self) {
+            tracing::info!(
+                "Wrong number of types when specializing {}. Using its default specialization.",
+                self.display(env.python_version(db))
+            );
+        }
+        Some(class.default_specialization(db))
     }
 
     /// Look up a [`KnownClass`] in its canonical module and return a [`Type`] representing all
