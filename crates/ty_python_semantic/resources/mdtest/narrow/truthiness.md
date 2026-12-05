@@ -641,3 +641,28 @@ def f(floaty: FloatNewType, complexy: ComplexNewType):
         expects_complex(complexy)  # fine
         expects_float(complexy)  # error: [invalid-argument-type]
 ```
+
+## Saved boolean results from ranges
+
+An `and` expression can return its range operand only if it was empty.
+A later truthiness check on the result can rule out that range.
+
+```py
+def range_result(mask: range, payload: str | None) -> str:
+    selected = mask and payload
+    if selected:
+        return selected
+    return ""
+
+def optional_range_result(mask: range | None, payload: str | None) -> str:
+    selected = mask and payload
+    if selected:
+        return selected
+    return ""
+
+def open_int_result(mask: int, payload: str | None) -> str:
+    selected = mask and payload
+    if selected:
+        return selected  # error: [invalid-explicit-return]
+    return ""
+```
