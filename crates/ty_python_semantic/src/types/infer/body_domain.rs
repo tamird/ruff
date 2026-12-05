@@ -78,13 +78,13 @@ pub fn check_overload_body<'db>(
     Ok(diagnostics)
 }
 
-/// Check an ordinary function under the concrete inputs of a positional call.
+/// Infer an ordinary function under the concrete inputs of a positional call.
 /// This leaves its public signature and ordinary body inference intact.
-pub fn check_fixed_function_body<'db>(
+pub fn infer_fixed_function_body<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
     arguments: &[Type<'db>],
-) -> Result<TypeCheckDiagnostics, BodyDomainError> {
+) -> Result<FunctionBodyView<'db>, BodyDomainError> {
     let ([], Some(implementation)) = function.overloads_and_implementation(db) else {
         return Err(BodyDomainError::Unsupported);
     };
@@ -147,9 +147,23 @@ pub fn check_fixed_function_body<'db>(
     if inference.fallback_type().is_some() {
         return Err(BodyDomainError::Unsupported);
     }
+    Ok(FunctionBodyView {
+        db,
+        domain,
+        inference,
+    })
+}
+
+/// Check an ordinary function under the concrete inputs of a positional call.
+pub fn check_fixed_function_body<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    arguments: &[Type<'db>],
+) -> Result<TypeCheckDiagnostics, BodyDomainError> {
+    let view = infer_fixed_function_body(db, function, arguments)?;
     let mut diagnostics = TypeCheckDiagnostics::default();
-    if let Some(inferred) = inference.diagnostics() {
-        let ordinary = super::infer_complete_scope_types(db, scope).diagnostics();
+    if let Some(inferred) = view.inference.diagnostics() {
+        let ordinary = super::infer_complete_scope_types(db, view.scope()).diagnostics();
         diagnostics.extend_filtered(inferred, |diagnostic| {
             ordinary.is_none_or(|ordinary| {
                 !ordinary.diagnostics().iter().any(|existing| {
@@ -209,11 +223,11 @@ impl<'db> OverloadBodyAnalysis<'db> {
     }
 
     /// Independent body views, available only when every declared domain is supported.
-    pub fn domains(&self, db: &'db dyn Db) -> impl Iterator<Item = OverloadBodyView<'db>> + '_ {
+    pub fn domains(&self, db: &'db dyn Db) -> impl Iterator<Item = FunctionBodyView<'db>> + '_ {
         self.domains
             .iter()
             .filter(|_| self.complete)
-            .map(move |(domain, inference)| OverloadBodyView {
+            .map(move |(domain, inference)| FunctionBodyView {
                 db,
                 domain: *domain,
                 inference,
@@ -229,19 +243,18 @@ impl<'db> OverloadBodyAnalysis<'db> {
     }
 }
 
-/// Facts for one admitted source body under one declared overload.
+/// Facts for one supported source body under a declared overload or a concrete positional call.
 ///
-/// Views are obtained only from a complete [`OverloadBodyAnalysis`]. They do not change ordinary
-/// inference or declaration types. Missing facts are not proof and must not be replaced with facts
-/// from another domain. AST arguments must belong to this view's source file.
+/// A view leaves ordinary inference and declaration types intact. Missing facts in this view
+/// cannot be replaced with facts from a different domain. AST arguments must belong to its file.
 #[derive(Clone, Copy)]
-pub struct OverloadBodyView<'db> {
+pub struct FunctionBodyView<'db> {
     db: &'db dyn Db,
     domain: FunctionBodyDomain<'db>,
     inference: &'db ScopeInference<'db>,
 }
 
-impl<'db> OverloadBodyView<'db> {
+impl<'db> FunctionBodyView<'db> {
     /// The exact implementation body owning this view.
     pub fn scope(self) -> ScopeId<'db> {
         self.domain.scope(self.db)

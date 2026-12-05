@@ -76,8 +76,8 @@ mod builder;
 mod legacy_type_alias;
 pub(crate) use body_domain::FunctionBodyDomain;
 pub use body_domain::{
-    BodyDomainError, OverloadBodyAnalysis, OverloadBodyView, check_fixed_function_body,
-    check_overload_body,
+    BodyDomainError, FunctionBodyView, OverloadBodyAnalysis, check_fixed_function_body,
+    check_overload_body, infer_fixed_function_body,
 };
 use legacy_type_alias::legacy_type_alias_definition;
 pub(super) use legacy_type_alias::legacy_type_alias_parameters;

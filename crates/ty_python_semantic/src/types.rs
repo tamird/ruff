@@ -169,11 +169,13 @@ mod function;
 mod generics;
 pub mod ide_support;
 mod infer;
-pub use infer::{BodyDomainError, check_fixed_function_body, check_overload_body};
+pub use infer::{
+    BodyDomainError, FunctionBodyView, OverloadBodyAnalysis, check_fixed_function_body,
+    check_overload_body, infer_fixed_function_body,
+};
 pub(crate) use infer::{
     FunctionBodyDomain, infer_definition_with_body_domain, infer_expression_with_body_domain,
 };
-pub use infer::{OverloadBodyAnalysis, OverloadBodyView};
 mod instance;
 mod iteration;
 mod known_instance;
