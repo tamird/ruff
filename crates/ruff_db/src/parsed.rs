@@ -1335,7 +1335,7 @@ else:
             let names = parsed
                 .tokens(&db)
                 .iter()
-                .filter(|token| token.kind() == ruff_python_ast::token::TokenKind::Name)
+                .filter(|token| token.kind() == ruff_python_ast::token::TokenKind::Identifier)
                 .count();
             assert_eq!(names, statements);
             let owner = parsed.suite().last().unwrap().node_index().load();
