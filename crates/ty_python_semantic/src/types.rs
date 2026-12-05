@@ -3052,6 +3052,24 @@ impl<'db> Type<'db> {
         Some((alias.origin(db), alias.specialization(db)))
     }
 
+    /// Returns the specialization of a generic class in this type's method resolution order.
+    ///
+    /// This includes the instance's own class. For example, an instance of
+    /// `class Child(Base[int])` carries the specialization `Base[int]`.
+    pub fn specialization_in_mro(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        class: StaticClassLiteral<'db>,
+    ) -> Option<Specialization<'db>> {
+        self.nominal_class(db, env)?
+            .iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .filter_map(ClassType::into_generic_alias)
+            .find(|base| base.origin(db) == class)
+            .map(|base| base.specialization(db))
+    }
+
     /// If this type is a class instance, returns its class.
     fn nominal_class(
         self,
