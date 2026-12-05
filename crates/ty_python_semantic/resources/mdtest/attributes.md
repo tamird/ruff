@@ -3905,11 +3905,17 @@ def _(obj: object):
 ### Possible unboundness
 
 ```py
+from collections import namedtuple
 from ty_extensions import Intersection
 
 class P: ...
 class Q: ...
 class R(P, Q): ...
+
+def namespace() -> dict[str, int]:
+    return {}
+
+Open = type("Open", (), namespace())
 
 def _(flag: bool):
     class A1:
@@ -3932,6 +3938,22 @@ def _(flag: bool):
         # error: [possibly-missing-attribute]
         a_and_b.x = R()
 
+    class BOpen(Open):
+        if flag:
+            x: Q = Q()
+
+    def inner_open(a_and_b: Intersection[A1, BOpen]):
+        # error: [possibly-missing-attribute]
+        a_and_b.x = R()
+
+    field_names = ["host", "port"]
+
+    class BNamedTuple(namedtuple("BNamedTuple", field_names)): ...
+
+    def inner_namedtuple(a_and_b: Intersection[A1, BNamedTuple]):
+        # error: [possibly-missing-attribute]
+        a_and_b.x = R()
+
     class A2:
         if flag:
             x: P = P()
@@ -3942,9 +3964,6 @@ def _(flag: bool):
     def inner2(a_and_b: Intersection[A2, B1]):
         reveal_type(a_and_b.x)  # revealed: P & Q
 
-        # TODO: this should not be an error, we need better intersection
-        # handling in `validate_attribute_assignment` for this
-        # error: [possibly-missing-attribute]
         a_and_b.x = R()
     # Same for class objects
     def inner2_class(a_and_b: Intersection[type[A2], type[B1]]):

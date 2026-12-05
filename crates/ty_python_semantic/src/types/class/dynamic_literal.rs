@@ -457,12 +457,19 @@ impl<'db> DynamicClassLiteral<'db> {
     /// Returns [`Member::unbound`] if the member is not found in the namespace dict,
     /// unless the namespace is dynamic, in which case returns `Unknown`.
     pub(super) fn own_class_member(self, db: &'db dyn Db, name: &str) -> Member<'db> {
-        // If the namespace is dynamic (not a literal dict) and the name isn't in `self.members`,
-        // return Unknown since we can't know what attributes might be defined.
+        let member = self.own_concrete_class_member(db, name);
+        if member.is_undefined() && self.has_dynamic_namespace(db) {
+            Member::definitely_declared(Type::unknown())
+        } else {
+            member
+        }
+    }
+
+    /// Look up an entry known to be present in the namespace dictionary.
+    pub(super) fn own_concrete_class_member(self, db: &'db dyn Db, name: &str) -> Member<'db> {
         self.members(db)
             .iter()
             .find_map(|(member_name, ty)| (name == member_name).then_some(*ty))
-            .or_else(|| self.has_dynamic_namespace(db).then(Type::unknown))
             .map_or_default(Member::definitely_declared)
     }
 

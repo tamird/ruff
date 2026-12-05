@@ -2990,7 +2990,8 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
                 ClassBase::Generic | ClassBase::Protocol => {
                     // Skip over these very special class bases that aren't really classes.
                 }
-                ClassBase::Any | ClassBase::Dynamic(_) if policy.require_concrete() => {}
+                ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_)
+                    if policy.require_concrete() => {}
                 ClassBase::Any | ClassBase::Dynamic(_) => {
                     // Note: calling `Type::from(superclass).member()` would be incorrect here.
                     // What we'd really want is a `Type::Any.own_class_member()` method,
@@ -3021,9 +3022,16 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
                         continue;
                     }
 
+                    let own_member = if policy.require_concrete()
+                        && let ClassType::NonGeneric(ClassLiteral::Dynamic(dynamic)) = class
+                    {
+                        dynamic.own_concrete_class_member(db, name)
+                    } else {
+                        class.own_class_member(db, &self.env, inherited_generic_context, name)
+                    };
                     let implicit = class.member_with_augmented_bindings(
                         db,
-                        class.own_class_member(db, &self.env, inherited_generic_context, name),
+                        own_member,
                         name,
                         MethodDecorator::ClassMethod,
                     );
