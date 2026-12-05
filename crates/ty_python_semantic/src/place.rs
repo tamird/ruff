@@ -742,7 +742,7 @@ fn builtins_symbol_impl<'db>(
         && let Some(namespace) = db.runtime_namespace(file)
         && namespace != file
     {
-        let export = exported_symbol(db, namespace, symbol, RequiresExplicitReExport::No);
+        let export = exported_symbol(db, namespace, symbol, RequiresExplicitReExport::Yes);
         if export.place.is_definitely_bound() {
             return Some((
                 Some(BuiltinSource {
