@@ -23,7 +23,7 @@ use crate::reachability::{ReachabilityEvaluationCache, is_range_reachable_in_dom
 use crate::semantic_model::HasType;
 use crate::types::call::{Argument, has_exact_runtime_class};
 use crate::types::constraints::ConstraintSetBuilder;
-use crate::types::dictionary::{CapturedKeywordTail, DictionaryItems};
+use crate::types::dictionary::{CapturedKeywordTail, DictionaryFallback, DictionaryItems};
 use crate::types::function::{KnownFunction, OverloadLiteral};
 use crate::types::generics::Specialization;
 use crate::types::ide_support::{CallInput, CallInputError, bound_call_input_types};
@@ -342,34 +342,51 @@ impl<'db> FunctionBodyView<'db> {
         .with_observed_unpacking(
             &call.arguments,
             |expression| self.expression_type(expression),
-            |expression| {
-                let ty = self
-                    .expression_type(expression)
-                    .ok_or(crate::types::dictionary::DictionaryFallback::Unavailable)?;
-                DictionaryItems::expression_or_observed(
-                    self.db,
-                    &env,
-                    scope,
-                    expression,
-                    Some(self.domain),
-                    &mut |expression| self.expression_type(expression),
-                    || {
-                        let reachability = ReachabilityEvaluationCache::new(
-                            scope,
-                            index
-                                .use_def_map(scope.file_scope_id(self.db))
-                                .reachability_constraints(),
-                        )
-                        .with_body_domain(Some(self.domain));
-                        DictionaryItems::observed(self.db, scope, expression, ty, &reachability)
-                    },
-                )
-            },
+            |expression| self.observe_dictionary(expression, scope),
         );
         if missing.get() {
             return Err(CallInputError::Incomplete);
         }
         bound_call_input_types(self.db, &env, callee, &arguments)
+    }
+
+    /// Observe dictionary entries at an expression in this body, including local updates.
+    pub fn dictionary_items(self, expression: &ast::Expr) -> Option<DictionaryItems<'db>> {
+        let file = self.scope().program_file(self.db);
+        let index = semantic_index(self.db, file);
+        let scope = index.scope_id(index.try_expression_scope_id(expression)?);
+        self.observe_dictionary(expression, scope).ok()
+    }
+
+    fn observe_dictionary(
+        self,
+        expression: &ast::Expr,
+        scope: ScopeId<'db>,
+    ) -> Result<DictionaryItems<'db>, DictionaryFallback> {
+        let ty = self
+            .expression_type(expression)
+            .ok_or(DictionaryFallback::Unavailable)?;
+        let file = scope.program_file(self.db);
+        let index = semantic_index(self.db, file);
+        let env = ProgramEnvironment::from_file(file);
+        DictionaryItems::expression_or_observed(
+            self.db,
+            &env,
+            scope,
+            expression,
+            Some(self.domain),
+            &mut |expression| self.expression_type(expression),
+            || {
+                let reachability = ReachabilityEvaluationCache::new(
+                    scope,
+                    index
+                        .use_def_map(scope.file_scope_id(self.db))
+                        .reachability_constraints(),
+                )
+                .with_body_domain(Some(self.domain));
+                DictionaryItems::observed(self.db, scope, expression, ty, &reachability)
+            },
+        )
     }
 }
 
