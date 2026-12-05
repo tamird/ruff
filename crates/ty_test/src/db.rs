@@ -184,8 +184,9 @@ impl SemanticDb for Db {
             FileSettings::Global => self.settings().dependency_metadata(self).as_ref(),
             FileSettings::InheritProjectConfig => None,
             FileSettings::File {
+                rules: _,
+                analysis: _,
                 dependency_metadata,
-                ..
             } => dependency_metadata.as_ref(),
         }
     }
@@ -226,7 +227,7 @@ fn file_settings(db: &dyn SemanticDb, file: File) -> FileSettings {
 
     FileSettings::File {
         rules: MdtestRuleSelection(mdtest_rule_selection(options.rules.as_ref(), None)),
-        analysis: mdtest_analysis_settings(options.analysis.as_ref()),
+        analysis: Box::new(mdtest_analysis_settings(options.analysis.as_ref())),
         dependency_metadata: options.dependency_metadata.map(|fixture| fixture.metadata),
     }
 }
@@ -238,7 +239,7 @@ enum FileSettings {
     InheritProjectConfig,
     File {
         rules: MdtestRuleSelection,
-        analysis: AnalysisSettings,
+        analysis: Box<AnalysisSettings>,
         dependency_metadata: Option<DependencyMetadata>,
     },
 }
@@ -247,14 +248,22 @@ impl FileSettings {
     fn rules<'db>(&'db self, db: &'db Db) -> &'db RuleSelection {
         match self {
             Self::Global | Self::InheritProjectConfig => db.settings().rule_selection(db),
-            Self::File { rules, .. } => rules,
+            Self::File {
+                rules,
+                analysis: _,
+                dependency_metadata: _,
+            } => rules,
         }
     }
 
     fn analysis<'db>(&'db self, db: &'db Db) -> &'db AnalysisSettings {
         match self {
             Self::Global | Self::InheritProjectConfig => db.settings().analysis(db),
-            Self::File { analysis, .. } => analysis,
+            Self::File {
+                rules: _,
+                analysis,
+                dependency_metadata: _,
+            } => analysis,
         }
     }
 }
@@ -303,6 +312,7 @@ fn mdtest_analysis_settings(options: Option<&Analysis>) -> AnalysisSettings {
         return_type_inference: return_type_inference_default,
         strict_generic_narrowing: strict_generic_narrowing_default,
         strict_equality_semantics: strict_equality_semantics_default,
+        widen_singleton_collection_elements: widen_singleton_collection_elements_default,
         respect_type_ignore_comments: respect_type_ignore_comments_default,
         allowed_unresolved_imports: allowed_unresolved_imports_default,
         replace_imports_with_any: replace_imports_with_any_default,
@@ -344,6 +354,9 @@ fn mdtest_analysis_settings(options: Option<&Analysis>) -> AnalysisSettings {
         strict_equality_semantics: options
             .strict_equality_semantics
             .unwrap_or(strict_equality_semantics_default),
+        widen_singleton_collection_elements: options
+            .widen_singleton_collection_elements
+            .unwrap_or(widen_singleton_collection_elements_default),
         respect_type_ignore_comments: options
             .respect_type_ignore_comments
             .unwrap_or(respect_type_ignore_comments_default),
