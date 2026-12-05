@@ -15,4 +15,6 @@ rust_crate(
         "//crates/ruff_text_size:ruff_text_size",
         "//crates/ty_static:ty_static",
     ],
+    unit_test = True,
+    test_data = glob(["src/**/snapshots/**"]),
 )

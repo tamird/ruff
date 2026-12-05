@@ -124,7 +124,11 @@ fn parse_and_index(
     if let Some(notebook) = source.as_notebook() {
         // Parse each cell independently so an error in one cell can't mask errors in another.
         // Keep the tokens because reparsing the concatenated source would lose cell boundaries.
-        let options = ParseOptions::from(Mode::Ipython).with_target_version(target_version);
+        let options = with_literal_namespace(
+            db,
+            ParseOptions::from(Mode::Ipython).with_target_version(target_version),
+            configuration.literal_namespace,
+        );
         let parsed =
             parse_cells_unchecked(&source, notebook.cell_offsets().content_ranges(), &options);
         return indexed::IndexedModule::new(parsed, TokenRetention::Keep);
@@ -1155,7 +1159,7 @@ class C[T](Base, metaclass=Meta):
 mod tests {
     use crate::Db;
     use crate::PythonFile;
-    use crate::files::{system_path_to_file, vendored_path_to_file};
+    use crate::files::{FileRootKind, system_path_to_file, vendored_path_to_file};
     use crate::parsed::{parsed_annotation_range, parsed_module, parsed_string_annotation};
     use crate::source::source_text;
     use crate::system::{
@@ -1308,8 +1312,12 @@ else:
     #[test]
     fn module_parser_is_part_of_the_parse_identity() -> crate::system::Result<()> {
         let mut db = TestDb::new();
-        db.write_file("test.py", "#first\nsecond")?;
-        let file = system_path_to_file(&db, "test.py").unwrap();
+        let root = SystemPath::new("site-packages");
+        db.files()
+            .try_add_root(&db, root, FileRootKind::SitePackages);
+        let path = root.join("test.py");
+        db.write_file(&path, "#first\nsecond")?;
+        let file = system_path_to_file(&db, &path).unwrap();
         let python = PythonFile::new(&db, file, PythonVersion::latest_ty());
         let embedded = PythonFile::new_with_module_parser(
             &db,
@@ -1323,6 +1331,7 @@ else:
             let module = parsed_module(&db, file);
             let parsed = module.load(&db);
             assert_eq!(parsed.suite().len(), statements);
+            assert_eq!(parsed.indexed.tokens.get().is_some(), file == embedded);
             let names = parsed
                 .tokens(&db)
                 .iter()
