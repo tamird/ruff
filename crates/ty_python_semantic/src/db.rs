@@ -48,8 +48,13 @@ pub trait Db: PythonCoreDb {
         false
     }
 
-    /// Supplies runtime names from a module in the requesting file's environment.
-    fn runtime_namespace<'db>(&'db self, _file: ProgramFile<'db>) -> Option<ProgramFile<'db>> {
+    /// Supplies names from an additional scope for the requesting file.
+    /// Annotation lookup tries the annotation scope, then the runtime scope.
+    fn provided_namespace<'db>(
+        &'db self,
+        _file: ProgramFile<'db>,
+        _usage: BuiltinUsage,
+    ) -> Option<ProgramFile<'db>> {
         None
     }
 

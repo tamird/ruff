@@ -737,20 +737,28 @@ fn builtins_symbol_impl<'db>(
     usage: BuiltinUsage,
 ) -> Option<(Option<BuiltinSource<'db>>, PlaceAndQualifiers<'db>)> {
     let program = env.program(db);
-    if matches!(usage, BuiltinUsage::Runtime)
-        && let Some(file) = env.program_file(db)
-        && let Some(namespace) = db.runtime_namespace(file)
-        && namespace != file
-    {
-        let export = exported_symbol(db, namespace, symbol, RequiresExplicitReExport::Yes);
-        if export.place.is_definitely_bound() {
-            return Some((
-                Some(BuiltinSource {
+    if let Some(file) = env.program_file(db) {
+        let lookup = |usage| {
+            let namespace = db.provided_namespace(file, usage)?;
+            if namespace == file {
+                return None;
+            }
+            let export = exported_symbol(db, namespace, symbol, RequiresExplicitReExport::Yes);
+            export.place.is_definitely_bound().then(|| {
+                let source = BuiltinSource {
                     scope: global_scope(db, namespace),
                     name: None,
-                }),
-                export,
-            ));
+                };
+                (Some(source), export)
+            })
+        };
+        let export = match usage {
+            BuiltinUsage::Runtime => lookup(BuiltinUsage::Runtime),
+            BuiltinUsage::Annotation => lookup(BuiltinUsage::Annotation)
+                .or_else(|| lookup(BuiltinUsage::Runtime)),
+        };
+        if export.is_some() {
+            return export;
         }
     }
     if let Some(file) = env.program_file(db)
