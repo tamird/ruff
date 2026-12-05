@@ -1,3 +1,5 @@
+use itertools::Itertools;
+
 use super::{
     Binding, Bindings, CallableBinding, CallableItem, CheckTypesMode, generic_context_has_paramspec,
 };
@@ -587,8 +589,17 @@ impl<'db> ConstructorBinding<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Option<Type<'db>> {
-        if self.constructor_kind().is_init() || self.constructed_class_literal(db, env).is_none() {
-            return None;
+        let class = self.constructed_class_literal(db, env)?;
+        if self.constructor_kind().is_init() {
+            // An initializer's annotation does not describe the call result. A host can
+            // attach immutable instance storage to the constructed value after binding.
+            let (_, binding) = self.callable().matching_overloads().exactly_one().ok()?;
+            let result = binding.return_ty;
+            result.provided_instance_fields(db)?;
+            let Type::NominalInstance(instance) = result else {
+                return None;
+            };
+            return (instance.class_literal(db, env) == class).then_some(result);
         }
 
         let matching_overloads = self
