@@ -93,6 +93,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, LazyCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::iter;
@@ -887,7 +888,7 @@ impl<'db, 'c> ConstraintSet<'db, 'c> {
             &mut limits,
             &mut ProjectionTypeBudget::new(budget.type_terms),
             |_variance, bounds| {
-                CandidateSolutions::try_solve_with_preference(db, env, build, bounds, true)
+                CandidateSolutions::try_solve_with_preference(db, env, build, bounds, true, &cache)
             },
         );
         if let Err(error @ ProjectionError::ConstructionBudgetExceeded) = result {
@@ -5669,13 +5670,7 @@ impl<'a, 'db> SolutionContext<'a, 'db> {
         cache: &'a SolutionCache<'db>,
     ) -> Self {
         Self {
-            limits: SolutionLimits {
-                traversal: Some(BoundedSolutionLimits {
-                    remaining_paths: budget.paths,
-                    remaining_visits: budget.visits,
-                }),
-                construction,
-            },
+            limits: SolutionLimits::bounded(budget, construction),
             cache,
         }
     }
@@ -5686,6 +5681,7 @@ impl<'a, 'db> SolutionContext<'a, 'db> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 struct SolutionLimits<'a> {
     traversal: Option<BoundedSolutionLimits>,
     construction: &'a ConstructionBudget,
@@ -5697,7 +5693,24 @@ struct BoundedSolutionLimits {
     remaining_visits: usize,
 }
 
-impl SolutionLimits<'_> {
+impl<'a> SolutionLimits<'a> {
+    fn bounded(budget: SolutionBudget, construction: &'a ConstructionBudget) -> Self {
+        Self {
+            traversal: Some(BoundedSolutionLimits {
+                remaining_paths: budget.paths,
+                remaining_visits: budget.visits,
+            }),
+            construction,
+        }
+    }
+
+    fn remaining_unlimited_construction(self) -> SolutionLimits<'static> {
+        SolutionLimits {
+            traversal: self.traversal,
+            construction: &ConstructionBudget::Unlimited,
+        }
+    }
+
     fn visit_node(&mut self) -> ControlFlow<ProjectionError> {
         if let Some(limits) = &mut self.traversal {
             let Some(remaining) = limits.remaining_visits.checked_sub(1) else {

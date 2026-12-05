@@ -11678,14 +11678,8 @@ impl<'db> Binding<'db> {
         if !eligible(inferred) {
             return None;
         }
-        let specialization = self.argument_type_context_specialization(
-            db,
-            env,
-            Some(inference),
-            constraints,
-            tcx,
-            mode,
-        );
+        let specialization =
+            self.argument_type_context_specialization(db, env, Some(inference), tcx, mode);
         let expected = parameter_type.apply_specialization(db, specialization.specialization);
         if expected != inferred && !eligible(expected) {
             return None;

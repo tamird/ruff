@@ -295,7 +295,7 @@ impl<'db> ConstraintSet<'db, '_> {
                 Box::new(CachedProjection {
                     key,
                     candidates,
-                    remaining: remaining.limits,
+                    remaining: remaining.limits.remaining_unlimited_construction(),
                 })
             }
         };
@@ -326,7 +326,7 @@ impl<'db> ConstraintSet<'db, '_> {
         let cache = SolutionCache::default();
         let mut limits = SolutionContext::bounded(budget, &ConstructionBudget::Unlimited, &cache);
         let paths = self.path_bounds_with_limits(db, env, inferable, &mut limits, search)?;
-        Ok((paths, limits.limits))
+        Ok((paths, limits.limits.remaining_unlimited_construction()))
     }
 
     fn path_bounds_with_limits(
@@ -445,6 +445,7 @@ impl<'db> ConstraintSet<'db, '_> {
             };
 
             for path in paths {
+                let cache = limits.cache;
                 let solution = CandidateSolutions::solve_path_with(
                     db,
                     env,
@@ -453,7 +454,9 @@ impl<'db> ConstraintSet<'db, '_> {
                     limits,
                     type_budget,
                     &mut |_, bound| {
-                        CandidateSolutions::try_solve_with_preference(db, env, build, bound, true)
+                        CandidateSolutions::try_solve_with_preference(
+                            db, env, build, bound, true, cache,
+                        )
                     },
                 );
                 let Some((solution, incomplete)) = (match solution {
@@ -618,17 +621,31 @@ impl<'db> ConstraintSet<'db, '_> {
             limits: saved_limits,
             types: type_budget,
         } = resources;
-        let path_bounds = self.path_bounds_with_limits(
-            db,
-            env,
-            inferable,
-            limits,
-            CandidateSearch::All(report_diagnostics),
-        )?;
-        let mut choose = choose;
-        path_bounds.solve_with_limits(db, env, limits, type_budget, |variance, bound| {
-            Ok(choose(variance, bound))
-        })
+        let cache = SolutionCache::default();
+        let mut context = SolutionContext {
+            limits: *saved_limits,
+            cache: &cache,
+        };
+        let result = self
+            .path_bounds_with_limits(
+                db,
+                env,
+                inferable,
+                &mut context,
+                CandidateSearch::All(report_diagnostics),
+            )
+            .and_then(|path_bounds| {
+                let mut choose = choose;
+                path_bounds.solve_with_limits(
+                    db,
+                    env,
+                    &mut context,
+                    type_budget,
+                    |variance, bound| Ok(choose(variance, bound)),
+                )
+            });
+        *saved_limits = context.limits;
+        result
     }
 
     /// Folds complete, correlated solutions without first allocating every solved path.

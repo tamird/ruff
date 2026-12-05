@@ -3788,7 +3788,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                         target_signature,
                     )
                 {
-                    return aggregate_relation;
+                    return Ok(aggregate_relation);
                 }
                 // Base case: both callable types contain a single signature.
                 self.check_signature_pair(db, source_signature, target_signature)

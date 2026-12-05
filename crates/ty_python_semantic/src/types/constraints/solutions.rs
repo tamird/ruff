@@ -1524,7 +1524,10 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                         else {
                             return ControlFlow::Continue(());
                         };
-                        this.limits.satisfied_path().map_break(Break::Limits)?;
+                        this.context
+                            .limits
+                            .satisfied_path()
+                            .map_break(Break::Limits)?;
                         let relation =
                             continue_if_ok(this.signed_path(storage, path, negative_scopes_from))?;
                         witnesses

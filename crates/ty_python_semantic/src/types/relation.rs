@@ -2698,7 +2698,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                     false
                 })
             {
-                return self.never();
+                return Ok(self.never());
             }
             // A typevar satisfies a relation when...it satisfies the relation. Yes that's a
             // tautology! We're moving the caller's subtyping/assignability requirement into a
@@ -3621,7 +3621,12 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 if let Some(value) = literal.as_string() =>
             {
                 if !str_has_character_sequence_base(db, env) {
-                    return self.check_type_pair(db, literal.fallback_instance(db, env), target);
+                    return self.query_type_pair(
+                        db,
+                        literal.fallback_instance(db, env),
+                        target,
+                        goal,
+                    );
                 }
                 self.check_sequence_literal(
                     db,
