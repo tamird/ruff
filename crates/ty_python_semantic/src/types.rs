@@ -3255,18 +3255,41 @@ impl<'db> Type<'db> {
                 .iter()
                 .find_map(|element| element.base_class_specialization(db, env, expected_class));
         }
-        let class = self.nominal_class(db, env)?;
-        class
+        self.specialization_in_mro(db, env, expected_class)
+    }
+
+    /// Returns the type arguments of the first specialization of `base` in this type's MRO.
+    ///
+    /// Pass the unspecialized class object, such as `Base` for an instance of
+    /// `class Child(Base[int])`. The result for that instance is `[int]`.
+    /// Returns `None` if the type has no class MRO or the base does not occur in it.
+    pub fn type_arguments_for_base(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        base: Type<'db>,
+    ) -> Option<&'db [Type<'db>]> {
+        let Type::ClassLiteral(base) = base.resolve_type_alias(db) else {
+            return None;
+        };
+        let ClassLiteral::Static(base) = base else {
+            return None;
+        };
+        Some(self.specialization_in_mro(db, env, base)?.types(db))
+    }
+
+    fn specialization_in_mro(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        class: StaticClassLiteral<'db>,
+    ) -> Option<Specialization<'db>> {
+        self.nominal_class(db, env)?
             .iter_mro(db)
             .filter_map(ClassBase::into_class)
-            .find_map(|base| {
-                let (class, specialization) = base.static_class_literal_and_specialization(db)?;
-                if class == expected_class {
-                    specialization
-                } else {
-                    None
-                }
-            })
+            .filter_map(ClassType::into_generic_alias)
+            .find(|base| base.origin(db) == class)
+            .map(|base| base.specialization(db))
     }
 
     /// If this type is a class instance, returns its class.
